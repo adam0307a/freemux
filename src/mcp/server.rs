@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 use super::jobs::JOBS;
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, detect_all_backends, execute_backend,
+    with_testing_instruction,
 };
 use crate::config::{AppConfig, PipelineStepConfig};
 use crate::parallel::{
@@ -124,11 +125,23 @@ pub fn resolve_run_request(
         None => None,
     };
 
+    let permission = args
+        .permission
+        .or_else(|| role.and_then(|r| r.permission))
+        .unwrap_or(cfg.defaults.permission);
+    // Workers that can edit are asked to cover their change with tests and run them, so broken
+    // code gets fixed on the cheap model instead of landing on a premium reviewer.
+    let prompt = if cfg.defaults.write_tests && permission != PermissionMode::ReadOnly {
+        with_testing_instruction(&args.prompt)
+    } else {
+        args.prompt
+    };
+
     Ok(RunRequest {
         backend,
         agent_name: args.agent,
         system_prompt,
-        prompt: args.prompt,
+        prompt,
         cwd: cwd_path,
         model: args.model.or_else(|| role.and_then(|r| r.model.clone())),
         cli_agent: args
@@ -137,10 +150,7 @@ pub fn resolve_run_request(
         variant: args
             .variant
             .or_else(|| role.and_then(|r| r.variant.clone())),
-        permission: args
-            .permission
-            .or_else(|| role.and_then(|r| r.permission))
-            .unwrap_or(cfg.defaults.permission),
+        permission,
         files: args.files,
         session_id: args.session_id,
         timeout_sec: args
@@ -1089,6 +1099,31 @@ mod tests {
         wt["verify"] = json!("");
         let disabled = resolve_run_request(&cfg, serde_json::from_value(wt).unwrap()).unwrap();
         assert_eq!(disabled.verify, None);
+    }
+
+    #[test]
+    fn edit_runs_get_the_testing_instruction_unless_disabled() {
+        let mut cfg = AppConfig::default();
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let args = |permission: &str| {
+            serde_json::from_value::<RunAgentArgs>(json!({
+                "backend": "opencode", "prompt": "add login", "cwd": cwd, "permission": permission
+            }))
+            .unwrap()
+        };
+
+        // Read-only runs cannot write tests, so their prompt is left alone.
+        assert_eq!(resolve_run_request(&cfg, args("read-only")).unwrap().prompt, "add login");
+
+        for permission in ["safe-edit", "yolo"] {
+            let prompt = resolve_run_request(&cfg, args(permission)).unwrap().prompt;
+            assert!(prompt.starts_with("add login"), "{permission}: {prompt}");
+            assert!(prompt.contains("test"), "{permission}: {prompt}");
+            assert!(prompt.len() > "add login".len(), "{permission}");
+        }
+
+        cfg.defaults.write_tests = false;
+        assert_eq!(resolve_run_request(&cfg, args("safe-edit")).unwrap().prompt, "add login");
     }
 
     #[test]

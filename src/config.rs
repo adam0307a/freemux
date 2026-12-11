@@ -80,8 +80,10 @@ pub struct DefaultsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
     /// How many times a failing `verify` is handed back to the same worker to fix (0 = never).
-    #[serde(default)]
+    /// Only matters when a `verify` command is set.
     pub verify_retries: u32,
+    /// Ask edit-capable runs to add tests for their change and run them before finishing.
+    pub write_tests: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -92,7 +94,8 @@ impl Default for DefaultsConfig {
             isolate_state: true,
             fallback: Vec::new(),
             verify: None,
-            verify_retries: 0,
+            verify_retries: 2,
+            write_tests: true,
         }
     }
 }
@@ -278,18 +281,27 @@ prompt_file = "agents/reviewer.md"
     }
 
     #[test]
-    fn verify_retries_default_to_zero_and_parse_from_defaults() {
-        assert_eq!(DefaultsConfig::default().verify_retries, 0);
+    fn test_and_retry_defaults_are_on_and_can_be_overridden() {
+        // Free workers should write tests and fix failing checks unless told otherwise.
+        assert!(DefaultsConfig::default().write_tests);
+        assert_eq!(DefaultsConfig::default().verify_retries, 2);
 
         let dir = tempfile::tempdir().unwrap();
         let toml_path = dir.path().join("freemux.toml");
         std::fs::write(
             &toml_path,
-            "[defaults]\nverify = \"cargo test\"\nverify_retries = 2\n",
+            "[defaults]\nverify = \"cargo test\"\nverify_retries = 4\nwrite_tests = false\n",
         )
         .unwrap();
         let cfg = AppConfig::load(Some(&toml_path)).unwrap();
         assert_eq!(cfg.defaults.verify.as_deref(), Some("cargo test"));
+        assert_eq!(cfg.defaults.verify_retries, 4);
+        assert!(!cfg.defaults.write_tests);
+
+        // Omitting the keys in a file keeps the defaults rather than zeroing them.
+        std::fs::write(&toml_path, "[defaults]\ntimeout_sec = 5\n").unwrap();
+        let cfg = AppConfig::load(Some(&toml_path)).unwrap();
+        assert!(cfg.defaults.write_tests);
         assert_eq!(cfg.defaults.verify_retries, 2);
     }
 

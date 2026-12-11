@@ -242,6 +242,21 @@ pub fn format_prompt_with_files(
     )
 }
 
+const TESTING_MARKER: &str = "[Testing]";
+
+/// Append a short instruction asking an edit-capable worker to cover its change with tests and run
+/// them before finishing. Idempotent, so a prompt resolved twice is not told twice.
+pub fn with_testing_instruction(prompt: &str) -> String {
+    if prompt.contains(TESTING_MARKER) {
+        return prompt.to_string();
+    }
+    format!(
+        "{prompt}\n\n{TESTING_MARKER}\nAdd or update automated tests that cover your change, then \
+         run the project's tests and fix any failures before you finish. If tests do not apply \
+         to this change (for example docs or config only), say so in one line instead."
+    )
+}
+
 /// Combine optional role system instructions with the user's task prompt.
 pub fn format_prompt(system_prompt: Option<&str>, prompt: &str) -> String {
     match system_prompt {
@@ -568,7 +583,10 @@ async fn verify_with_retries<H: VerifyRetryHost>(host: &mut H, max_retries: u32)
         let Some(verdict) = host.verify().await else {
             return;
         };
-        if verdict.passed || attempt >= max_retries {
+        // No exit code and no timeout means the check never ran (missing toolchain) or was
+        // cancelled; editing code cannot fix that, so do not spend the worker's quota on it.
+        let never_ran = verdict.exit_code.is_none() && !verdict.timed_out;
+        if verdict.passed || never_ran || attempt >= max_retries {
             return;
         }
         attempt += 1;
@@ -890,10 +908,21 @@ mod tests {
         assert!(verify_retry_prompt("add login", &timed_out).contains("timed out"));
     }
 
+    #[test]
+    fn testing_instruction_is_appended_once() {
+        let once = with_testing_instruction("add login");
+        assert!(once.starts_with("add login"));
+        assert!(once.contains("test"));
+        assert!(once.len() > "add login".len());
+        assert_eq!(with_testing_instruction(&once), once);
+    }
+
     /// Scripted stand-in for the worktree: `checks[i]` is what the i-th verify call reports
     /// (`None` = nothing to verify); calls past the script keep failing.
     struct FakeHost {
         checks: Vec<Option<bool>>,
+        /// Report a check that could not even start (no exit code, no timeout).
+        unrunnable: bool,
         rerun_succeeds: bool,
         verifies: u32,
         reruns: Vec<u32>,
@@ -903,6 +932,7 @@ mod tests {
         fn new(checks: &[Option<bool>]) -> Self {
             Self {
                 checks: checks.to_vec(),
+                unrunnable: false,
                 rerun_succeeds: true,
                 verifies: 0,
                 reruns: Vec::new(),
@@ -914,6 +944,12 @@ mod tests {
         async fn verify(&mut self) -> Option<worktree::VerifyResult> {
             let next = self.checks.get(self.verifies as usize).copied().unwrap_or(Some(false));
             self.verifies += 1;
+            if self.unrunnable {
+                let mut v = verdict(false);
+                v.exit_code = None;
+                v.output_tail = "Failed to start verify command: not found".to_string();
+                return Some(v);
+            }
             next.map(verdict)
         }
 
@@ -952,6 +988,16 @@ mod tests {
     async fn verify_loop_without_retries_never_reruns() {
         let mut host = FakeHost::new(&[Some(false)]);
         verify_with_retries(&mut host, 0).await;
+        assert_eq!(host.verifies, 1);
+        assert!(host.reruns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_loop_does_not_retry_a_check_that_could_not_run() {
+        // A missing toolchain is not something the model can fix by editing code.
+        let mut host = FakeHost::new(&[]);
+        host.unrunnable = true;
+        verify_with_retries(&mut host, 3).await;
         assert_eq!(host.verifies, 1);
         assert!(host.reruns.is_empty());
     }
