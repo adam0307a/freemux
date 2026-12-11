@@ -196,7 +196,8 @@ impl FreemuxThread {
         };
         self.turns.push(turn.clone());
 
-        let dir = threads_dir().ok_or_else(|| anyhow::anyhow!("Could not resolve home directory"))?;
+        let dir =
+            write_threads_dir().ok_or_else(|| anyhow::anyhow!("Could not resolve home directory"))?;
         self.append_turn_to_dir(&dir, &turn)
     }
 
@@ -292,6 +293,13 @@ impl FreemuxThread {
             persisted_base_session: has_base,
         })
     }
+}
+
+/// Where new turns are persisted. Unit tests finish TUI runs through the real `record_turn`, so
+/// they never get the user's actual thread directory (same rule as `attach_base_session`).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn write_threads_dir() -> Option<PathBuf> {
+    if cfg!(test) { None } else { threads_dir() }
 }
 
 /// Directory storing persisted `freemux` cross-CLI conversation threads (`~/.freemux/threads`).
@@ -803,6 +811,27 @@ mod tests {
             "do x",
             "boom"
         ));
+    }
+
+    #[test]
+    fn record_turn_leaves_the_real_threads_dir_alone_under_test() {
+        // TUI tests finish runs through the real `record_turn`; they must not litter the
+        // user's actual `~/.freemux/threads`.
+        let marker = format!("leak-marker-{}", Uuid::new_v4());
+        let mut thread = FreemuxThread::new(None);
+        let _ = thread.record_turn("opencode", None, "success", &marker, "ok", None);
+        assert_eq!(thread.turns.len(), 1, "the turn is still kept in memory");
+
+        if let Some(dir) = threads_dir() {
+            let leaked = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    fs::read_to_string(e.path()).is_ok_and(|text| text.contains(&marker))
+                });
+            assert!(!leaked, "record_turn wrote into the real threads dir");
+        }
     }
 
     #[test]
