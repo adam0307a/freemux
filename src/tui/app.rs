@@ -4693,10 +4693,7 @@ impl App {
         self.result_prompt = prompt.clone();
         self.result_scroll = 0;
 
-        if status == "success"
-            && self.memory_mode != MemoryMode::Off
-            && !prompt.trim().is_empty()
-        {
+        if memory::should_record_turn(self.memory_mode, &status, &prompt, &text) {
             let cwd_now = self.effective_cwd().to_string_lossy().into_owned();
             let _ = self.thread.record_turn(
                 backend.as_str(),

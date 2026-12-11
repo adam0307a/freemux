@@ -21,6 +21,10 @@ const MAX_THREAD_CONTEXT_CHARS: usize = 48 * 1024;
 const MAX_PROJECT_MEMORY_CHARS: usize = 16 * 1024;
 const MAX_TURN_PROMPT_CHARS: usize = 4_000;
 const MAX_TURN_RESULT_CHARS: usize = 8_000;
+/// Only the most recent hard failures are kept in the rendered context, each one short.
+const MAX_FAILED_ATTEMPTS: usize = 5;
+const MAX_FAILED_PROMPT_CHARS: usize = 300;
+const MAX_FAILED_RESULT_CHARS: usize = 500;
 
 /// Controls which `freemux`-owned memory layers are injected into a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -353,16 +357,27 @@ pub fn render_memory_markdown(
         out.push_str("\n\n---\n\n");
     }
 
-    if !thread.turns.is_empty() {
+    // Only successful turns are real conversation; anything else is a recorded dead end.
+    let ok_turns: Vec<&ThreadTurn> = thread
+        .turns
+        .iter()
+        .filter(|t| t.status == "success")
+        .collect();
+    let failed_turns: Vec<&ThreadTurn> = thread
+        .turns
+        .iter()
+        .filter(|t| t.status != "success")
+        .collect();
+
+    if !ok_turns.is_empty() {
         out.push_str(&format!(
             "## Active freemux Thread (`{}` · {} turn(s))\n\n",
             thread.id,
-            thread.turns.len()
+            ok_turns.len()
         ));
 
         // Format every turn cleanly, then keep Turn #1 + as many latest turns as fit in budget.
-        let formatted: Vec<String> = thread
-            .turns
+        let formatted: Vec<String> = ok_turns
             .iter()
             .enumerate()
             .map(|(i, t)| {
@@ -416,6 +431,27 @@ pub fn render_memory_markdown(
                 out.push_str(&formatted[idx]);
                 out.push('\n');
             }
+        }
+    }
+
+    if !failed_turns.is_empty() {
+        out.push_str("\n## Failed attempts (do not retry as-is)\n\n");
+        let skip = failed_turns.len().saturating_sub(MAX_FAILED_ATTEMPTS);
+        for t in &failed_turns[skip..] {
+            let model_part = t
+                .model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **{}{}** — {}\n  - Prompt: {}\n  - Output: {}\n",
+                t.backend,
+                model_part,
+                t.status,
+                one_line(&t.prompt, MAX_FAILED_PROMPT_CHARS),
+                one_line(&t.result, MAX_FAILED_RESULT_CHARS),
+            ));
         }
     }
 
@@ -478,6 +514,25 @@ pub fn export_memory_context(
     let out_path = out_dir.join(format!("{}.md", thread.id));
     fs::write(&out_path, md)?;
     Ok(Some(out_path))
+}
+
+/// Whether a finished run is a dead end worth remembering: a hard failure, but not a timeout,
+/// a cancellation or a quota problem (those say nothing about whether the approach was wrong).
+pub fn is_recordable_failure(status: &str, output: &str) -> bool {
+    !matches!(status, "success" | "timeout" | "cancelled")
+        && !crate::quota::looks_rate_limited(output)
+}
+
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn should_record_turn(mode: MemoryMode, status: &str, prompt: &str, output: &str) -> bool {
+    mode != MemoryMode::Off
+        && !prompt.trim().is_empty()
+        && (status == "success" || is_recordable_failure(status, output))
+}
+
+/// Collapse whitespace so a multi-line prompt or error fits one Markdown list line.
+fn one_line(s: &str, max: usize) -> String {
+    truncate_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
 }
 
 fn first_line_title(prompt: &str) -> String {
@@ -630,5 +685,137 @@ mod tests {
         assert!(fused.contains("Full trace tool outputs included"));
         assert!(fused.contains("## Active freemux Thread"));
         assert!(fused.contains("Continue from Antigravity chat"));
+    }
+
+    fn turn(backend: &str, status: &str, prompt: &str, result: &str) -> ThreadTurn {
+        ThreadTurn {
+            ts_unix: 1,
+            backend: backend.to_string(),
+            model: None,
+            status: status.to_string(),
+            prompt: prompt.to_string(),
+            result: result.to_string(),
+        }
+    }
+
+    #[test]
+    fn failed_turns_render_in_their_own_section_and_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = FreemuxThread::new(None);
+        let turns = [
+            turn(
+                "opencode",
+                "success",
+                "find the login bug",
+                "bug is in auth.rs",
+            ),
+            turn(
+                "cline",
+                "verify_failed",
+                "patch it with a regex",
+                "tests still red",
+            ),
+            turn("deepseek", "success", "try a parser instead", "fixed"),
+        ];
+        let mut file = None;
+        for t in &turns {
+            thread.turns.push(t.clone());
+            file = Some(thread.append_turn_to_dir(dir.path(), t).unwrap());
+        }
+
+        let loaded = FreemuxThread::load_from_file(&file.unwrap()).unwrap();
+        assert_eq!(loaded.turns[1].status, "verify_failed");
+
+        let md = render_memory_markdown(&loaded, None, MemoryMode::Thread).unwrap();
+        let (turns_part, failed_part) = md
+            .split_once("## Failed attempts (do not retry as-is)")
+            .expect("failed attempts section");
+        // Failed turn is not numbered as a normal turn and does not shift numbering.
+        assert!(turns_part.contains("Turn #1 (opencode"));
+        assert!(turns_part.contains("Turn #2 (deepseek"));
+        assert!(!md.contains("Turn #3"));
+        assert!(!turns_part.contains("patch it with a regex"));
+        assert!(failed_part.contains("cline"));
+        assert!(failed_part.contains("verify_failed"));
+        assert!(failed_part.contains("patch it with a regex"));
+        assert!(failed_part.contains("tests still red"));
+    }
+
+    #[test]
+    fn failed_attempts_section_keeps_only_the_most_recent_failures() {
+        let mut thread = FreemuxThread::new(None);
+        thread.turns.push(turn("opencode", "success", "goal", "ok"));
+        for i in 1..=7 {
+            thread
+                .turns
+                .push(turn("cline", "error", &format!("attempt-{i}"), "boom"));
+        }
+
+        let md = render_memory_markdown(&thread, None, MemoryMode::Thread).unwrap();
+        assert!(!md.contains("attempt-1"));
+        assert!(!md.contains("attempt-2"));
+        for i in 3..=7 {
+            assert!(md.contains(&format!("attempt-{i}")), "missing attempt-{i}");
+        }
+    }
+
+    #[test]
+    fn thread_with_only_failures_has_no_empty_turn_list() {
+        let mut thread = FreemuxThread::new(None);
+        thread
+            .turns
+            .push(turn("cline", "error", "first try", "boom"));
+
+        let md = render_memory_markdown(&thread, None, MemoryMode::Thread).unwrap();
+        assert!(md.contains("## Failed attempts (do not retry as-is)"));
+        assert!(!md.contains("## Active freemux Thread"));
+        assert!(!md.contains("Turn #1"));
+    }
+
+    #[test]
+    fn should_record_turn_covers_success_hard_failures_and_opt_out() {
+        let on = MemoryMode::Thread;
+        assert!(should_record_turn(on, "success", "do x", "done"));
+        assert!(should_record_turn(on, "verify_failed", "do x", "tests red"));
+        assert!(should_record_turn(
+            on,
+            "error",
+            "do x",
+            "compile error in main.rs"
+        ));
+        assert!(!should_record_turn(on, "timeout", "do x", "partial"));
+        assert!(!should_record_turn(
+            on,
+            "error",
+            "do x",
+            "429 Too Many Requests"
+        ));
+        assert!(!should_record_turn(on, "success", "   ", "done"));
+        assert!(!should_record_turn(
+            MemoryMode::Off,
+            "success",
+            "do x",
+            "done"
+        ));
+        assert!(!should_record_turn(
+            MemoryMode::Off,
+            "error",
+            "do x",
+            "boom"
+        ));
+    }
+
+    #[test]
+    fn only_hard_failures_are_recordable() {
+        assert!(!is_recordable_failure("success", "fine"));
+        assert!(!is_recordable_failure("timeout", "partial output"));
+        assert!(!is_recordable_failure("cancelled", ""));
+        assert!(is_recordable_failure("verify_failed", "tests still red"));
+        assert!(is_recordable_failure("error", "compile error in main.rs"));
+        // Quota problems say nothing about whether the approach was wrong.
+        assert!(!is_recordable_failure(
+            "error",
+            "HTTP 429 Too Many Requests"
+        ));
     }
 }

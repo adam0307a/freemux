@@ -2420,7 +2420,7 @@ fn selector_value(app: &App, field: FieldId) -> String {
             "off".to_string()
         },
         FieldId::Memory => {
-            let n = app.thread.turns.len();
+            let n = app.thread.turns.iter().filter(|t| t.status == "success").count();
             let mem_bytes = crate::memory::estimate_memory_bytes(
                 &app.thread,
                 std::path::Path::new(app.cwd.value().trim()),
