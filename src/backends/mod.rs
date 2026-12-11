@@ -163,6 +163,9 @@ pub struct RunRequest {
     /// A failing check turns the run into `verify_failed`. Only used with `worktree`; it gets
     /// its own `timeout_sec` budget, so a run can take up to twice the timeout in total.
     pub verify: Option<String>,
+    /// How many times a failing `verify` is fed back to the same backend to fix before giving up.
+    /// `0` keeps the single-shot behaviour. Only used together with `verify`.
+    pub verify_retries: u32,
     /// Optional live output sink (used by the TUI).
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     /// Optional cancellation channel (used by the TUI).
@@ -477,41 +480,34 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
         let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
     } else if let Some(ref wt) = wt_handle {
         match worktree::collect_worktree_diff(wt) {
-            Ok(Some(mut diff)) => {
+            Ok(Some(diff)) => {
                 if let Some(tx) = &req.events {
                     let _ = tx.send(ProcessEvent::Stdout(format!(
                         "[worktree] diff ready: {} file(s) (+{} -{}) — press F6 to review & apply\n",
                         diff.files_changed, diff.insertions, diff.deletions
                     )));
                 }
-                if let Some(command) = req.verify.as_deref()
-                    && final_result.status == "success"
-                {
-                    if let Some(tx) = &req.events {
-                        let _ = tx.send(ProcessEvent::Stdout(format!(
-                            "[verify] running `{command}` in worktree\n"
-                        )));
-                    }
-                    let verdict = worktree::run_verify(
-                        &wt.effective_cwd(),
-                        command,
-                        req.timeout_sec,
-                        req.cancel.clone(),
-                    )
-                    .await;
-                    if let Some(tx) = &req.events {
-                        let _ = tx.send(ProcessEvent::Stdout(format!(
-                            "[verify] {} ({} ms)\n",
-                            if verdict.passed { "passed" } else { "FAILED" },
-                            verdict.elapsed_ms
-                        )));
-                    }
-                    if !verdict.passed {
-                        final_result.status = "verify_failed".to_string();
-                    }
-                    diff.verify = Some(verdict);
+                let mut host = WorktreeVerifyHost {
+                    req: &req,
+                    wt,
+                    primary,
+                    result: final_result,
+                    diff,
+                    discard: false,
+                };
+                verify_with_retries(&mut host, req.verify_retries).await;
+                let WorktreeVerifyHost {
+                    result,
+                    diff,
+                    discard,
+                    ..
+                } = host;
+                final_result = result;
+                if discard {
+                    let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+                } else {
+                    final_result.worktree = Some(diff);
                 }
-                final_result.worktree = Some(diff);
             }
             Ok(None) => {
                 let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
@@ -548,6 +544,170 @@ fn no_candidate_message(skipped: &[String]) -> String {
         "no backend in the chain could be run".to_string()
     } else {
         format!("every backend in the chain is out of quota: {}", skipped.join(", "))
+    }
+}
+
+/// Upper bound for `verify_retries`, so a misconfigured value cannot loop a free tier dry.
+pub const MAX_VERIFY_RETRIES: u32 = 5;
+
+/// The world a verify/retry loop acts on (a trait so the loop itself is unit-testable).
+trait VerifyRetryHost {
+    /// Run the verify check against the current worktree state. `None` means there was nothing
+    /// to verify (no check configured, or the worker run did not succeed).
+    async fn verify(&mut self) -> Option<worktree::VerifyResult>;
+    /// Hand the failed check back to the worker for another attempt (`attempt` counts from 1).
+    /// Returns whether the worker finished cleanly so the new state is worth verifying.
+    async fn rerun(&mut self, attempt: u32, failed: &worktree::VerifyResult) -> bool;
+}
+
+/// Verify, and while the check fails and retries remain, hand it back to the worker and verify
+/// again. Stops early when there is nothing to verify or a retry could not finish cleanly.
+async fn verify_with_retries<H: VerifyRetryHost>(host: &mut H, max_retries: u32) {
+    let mut attempt = 0;
+    loop {
+        let Some(verdict) = host.verify().await else {
+            return;
+        };
+        if verdict.passed || attempt >= max_retries {
+            return;
+        }
+        attempt += 1;
+        if !host.rerun(attempt, &verdict).await {
+            return;
+        }
+    }
+}
+
+/// Prompt for a retry: the original task plus what the failed check said. It is rebuilt from the
+/// original prompt each time, so earlier failures never pile up, and it stays self-contained for
+/// backends that cannot resume a session.
+fn verify_retry_prompt(original: &str, failed: &worktree::VerifyResult) -> String {
+    let outcome = if failed.timed_out { "timed out" } else { "failed" };
+    let exit = failed
+        .exit_code
+        .map(|code| format!(" (exit code {code})"))
+        .unwrap_or_default();
+    format!(
+        "{original}\n\n[Verification {outcome}]\nYour previous changes in this working directory \
+         were checked with `{}` and the check {outcome}{exit}. Last output:\n{}\n\n\
+         Fix the problem so the check passes. Keep your earlier work; do not start over.",
+        failed.command, failed.output_tail
+    )
+}
+
+/// [`VerifyRetryHost`] backed by the real worktree and backend runners.
+struct WorktreeVerifyHost<'a> {
+    req: &'a RunRequest,
+    wt: &'a worktree::WorktreeHandle,
+    primary: BackendKind,
+    result: RunResult,
+    diff: WorktreeDiff,
+    /// The worktree result must be dropped: a retry was cancelled or undid every change.
+    discard: bool,
+}
+
+impl WorktreeVerifyHost<'_> {
+    fn say(&self, line: String) {
+        if let Some(tx) = &self.req.events {
+            let _ = tx.send(ProcessEvent::Stdout(line));
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.req.cancel.as_ref().is_some_and(|c| *c.borrow())
+    }
+}
+
+impl VerifyRetryHost for WorktreeVerifyHost<'_> {
+    async fn verify(&mut self) -> Option<worktree::VerifyResult> {
+        let req = self.req;
+        let command = req.verify.as_deref()?;
+        if self.result.status != "success" {
+            return None;
+        }
+        self.say(format!("[verify] running `{command}` in worktree\n"));
+        let verdict = worktree::run_verify(
+            &self.wt.effective_cwd(),
+            command,
+            req.timeout_sec,
+            req.cancel.clone(),
+        )
+        .await;
+        self.say(format!(
+            "[verify] {} ({} ms)\n",
+            if verdict.passed { "passed" } else { "FAILED" },
+            verdict.elapsed_ms
+        ));
+        if !verdict.passed {
+            self.result.status = "verify_failed".to_string();
+        }
+        self.diff.verify = Some(verdict.clone());
+        Some(verdict)
+    }
+
+    async fn rerun(&mut self, attempt: u32, failed: &worktree::VerifyResult) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        // Retry on the backend that produced the current result (it may be a fallback).
+        let backend = self.result.backend;
+        let now = crate::quota::now_unix();
+        if let Some(hint) = crate::quota::STORE
+            .current(backend, now)
+            .and_then(|s| crate::quota::exhausted_hint(&s, now))
+        {
+            self.say(format!("[verify] {backend} exhausted ({hint}), not retrying\n"));
+            return false;
+        }
+        self.say(format!(
+            "[verify] check failed, asking {backend} to fix it (retry {attempt}/{})\n",
+            self.req.verify_retries
+        ));
+
+        let mut rerun_req = self.req.clone();
+        rerun_req.backend = backend;
+        rerun_req.prompt = verify_retry_prompt(&self.req.prompt, failed);
+        rerun_req.session_id = self.result.session_id.clone();
+        if backend != self.primary {
+            // A model id from the primary CLI means nothing to a fallback CLI.
+            rerun_req.model = None;
+        }
+
+        let outcome = execute_single_backend(rerun_req).await;
+        let cancelled = self.cancelled();
+        let failure = if cancelled { None } else { run_failure_text(&outcome) };
+        crate::quota::after_run(backend, failure.as_deref());
+        let mut next = match outcome {
+            Ok(next) => next,
+            Err(err) => {
+                self.say(format!("[verify] retry could not run: {err:#}\n"));
+                return false;
+            }
+        };
+
+        next.attempted_backends = std::mem::take(&mut self.result.attempted_backends);
+        next.fallback_from = self.result.fallback_from;
+        next.execution_time_ms += self.result.execution_time_ms;
+        let clean = next.status == "success";
+        self.result = next;
+
+        if cancelled {
+            self.discard = true;
+            return false;
+        }
+        // The worktree changed: refresh the diff so what gets reviewed is what is really there.
+        match worktree::collect_worktree_diff(self.wt) {
+            Ok(Some(diff)) => self.diff = diff,
+            Ok(None) => {
+                self.discard = true;
+                return false;
+            }
+            Err(err) => {
+                self.say(format!("[worktree] warning: failed to collect diff: {err}\n"));
+                return false;
+            }
+        }
+        clean
     }
 }
 
@@ -680,6 +840,7 @@ mod tests {
             fallback: Vec::new(),
             worktree: false,
             verify: None,
+            verify_retries: 0,
             events: Some(tx),
             cancel: None,
             questions: None,
@@ -702,5 +863,113 @@ mod tests {
             no_candidate_message(&["claude (resets in 2h14m)".into(), "codex (resets in 41m)".into()]),
             "every backend in the chain is out of quota: claude (resets in 2h14m), codex (resets in 41m)"
         );
+    }
+
+    fn verdict(passed: bool) -> worktree::VerifyResult {
+        worktree::VerifyResult {
+            command: "cargo test".to_string(),
+            passed,
+            exit_code: Some(if passed { 0 } else { 101 }),
+            timed_out: false,
+            elapsed_ms: 0,
+            output_tail: "test auth::login ... FAILED".to_string(),
+        }
+    }
+
+    #[test]
+    fn verify_retry_prompt_carries_task_command_exit_code_and_output() {
+        let prompt = verify_retry_prompt("add login", &verdict(false));
+        assert!(prompt.contains("add login"));
+        assert!(prompt.contains("`cargo test`"));
+        assert!(prompt.contains("101"));
+        assert!(prompt.contains("test auth::login ... FAILED"));
+
+        let mut timed_out = verdict(false);
+        timed_out.timed_out = true;
+        timed_out.exit_code = None;
+        assert!(verify_retry_prompt("add login", &timed_out).contains("timed out"));
+    }
+
+    /// Scripted stand-in for the worktree: `checks[i]` is what the i-th verify call reports
+    /// (`None` = nothing to verify); calls past the script keep failing.
+    struct FakeHost {
+        checks: Vec<Option<bool>>,
+        rerun_succeeds: bool,
+        verifies: u32,
+        reruns: Vec<u32>,
+    }
+
+    impl FakeHost {
+        fn new(checks: &[Option<bool>]) -> Self {
+            Self {
+                checks: checks.to_vec(),
+                rerun_succeeds: true,
+                verifies: 0,
+                reruns: Vec::new(),
+            }
+        }
+    }
+
+    impl VerifyRetryHost for FakeHost {
+        async fn verify(&mut self) -> Option<worktree::VerifyResult> {
+            let next = self.checks.get(self.verifies as usize).copied().unwrap_or(Some(false));
+            self.verifies += 1;
+            next.map(verdict)
+        }
+
+        async fn rerun(&mut self, attempt: u32, _failed: &worktree::VerifyResult) -> bool {
+            self.reruns.push(attempt);
+            self.rerun_succeeds
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_loop_stops_immediately_when_the_check_passes() {
+        let mut host = FakeHost::new(&[Some(true)]);
+        verify_with_retries(&mut host, 3).await;
+        assert_eq!(host.verifies, 1);
+        assert!(host.reruns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_loop_reruns_until_the_check_passes() {
+        let mut host = FakeHost::new(&[Some(false), Some(false), Some(true)]);
+        verify_with_retries(&mut host, 3).await;
+        assert_eq!(host.verifies, 3);
+        assert_eq!(host.reruns, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn verify_loop_gives_up_after_the_retry_budget() {
+        let mut host = FakeHost::new(&[]);
+        verify_with_retries(&mut host, 2).await;
+        assert_eq!(host.reruns, vec![1, 2]);
+        // One initial check plus one after each retry, and no more.
+        assert_eq!(host.verifies, 3);
+    }
+
+    #[tokio::test]
+    async fn verify_loop_without_retries_never_reruns() {
+        let mut host = FakeHost::new(&[Some(false)]);
+        verify_with_retries(&mut host, 0).await;
+        assert_eq!(host.verifies, 1);
+        assert!(host.reruns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_loop_stops_when_a_rerun_fails() {
+        let mut host = FakeHost::new(&[]);
+        host.rerun_succeeds = false;
+        verify_with_retries(&mut host, 3).await;
+        assert_eq!(host.reruns, vec![1]);
+        assert_eq!(host.verifies, 1);
+    }
+
+    #[tokio::test]
+    async fn verify_loop_does_nothing_when_there_is_nothing_to_verify() {
+        let mut host = FakeHost::new(&[None]);
+        verify_with_retries(&mut host, 3).await;
+        assert_eq!(host.verifies, 1);
+        assert!(host.reruns.is_empty());
     }
 }

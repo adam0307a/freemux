@@ -108,6 +108,14 @@ pub fn resolve_run_request(
     } else {
         None
     };
+    // Retries feed a failing verify back to the worker, so they only exist alongside a verify.
+    let verify_retries = if verify.is_some() {
+        cfg.defaults
+            .verify_retries
+            .min(crate::backends::MAX_VERIFY_RETRIES)
+    } else {
+        0
+    };
 
     let system_prompt = match role {
         Some(r) => cfg
@@ -154,6 +162,7 @@ pub fn resolve_run_request(
         },
         worktree: args.worktree,
         verify,
+        verify_retries,
         events: None,
         cancel: None,
         questions: None,
@@ -372,7 +381,7 @@ fn handle_tools_list() -> Value {
                         },
                         "verify": {
                             "type": "string",
-                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true. Defaults to [defaults] verify; pass \"\" to skip it. The worktree is a fresh checkout: include dependency install steps if needed."
+                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true. Defaults to [defaults] verify; pass \"\" to skip it. With [defaults] verify_retries set, a failing check is handed back to the same worker to fix that many times before the run is reported. The worktree is a fresh checkout: include dependency install steps if needed."
                         }
                     },
                     "required": ["prompt", "cwd"]
@@ -1080,6 +1089,35 @@ mod tests {
         wt["verify"] = json!("");
         let disabled = resolve_run_request(&cfg, serde_json::from_value(wt).unwrap()).unwrap();
         assert_eq!(disabled.verify, None);
+    }
+
+    #[test]
+    fn verify_retries_follow_verify_and_are_capped() {
+        let mut cfg = AppConfig::default();
+        cfg.defaults.verify = Some("cargo test".to_string());
+        cfg.defaults.verify_retries = 2;
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let base = json!({ "backend": "opencode", "prompt": "hi", "cwd": cwd });
+        let resolve = |cfg: &AppConfig, args: Value| {
+            resolve_run_request(cfg, serde_json::from_value(args).unwrap()).unwrap()
+        };
+
+        // Retries only make sense with a verify command, which needs a worktree.
+        assert_eq!(resolve(&cfg, base.clone()).verify_retries, 0);
+
+        let mut wt = base.clone();
+        wt["worktree"] = json!(true);
+        assert_eq!(resolve(&cfg, wt.clone()).verify_retries, 2);
+
+        let mut no_verify = wt.clone();
+        no_verify["verify"] = json!("");
+        assert_eq!(resolve(&cfg, no_verify).verify_retries, 0);
+
+        cfg.defaults.verify_retries = 99;
+        assert_eq!(
+            resolve(&cfg, wt).verify_retries,
+            crate::backends::MAX_VERIFY_RETRIES
+        );
     }
 
     #[tokio::test]

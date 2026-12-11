@@ -666,6 +666,7 @@ mod tests {
             fallback: Vec::new(),
             worktree: false,
             verify: None,
+            verify_retries: 0,
             events: None,
             cancel: None,
             questions: None,

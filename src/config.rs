@@ -79,6 +79,9 @@ pub struct DefaultsConfig {
     /// Default shell command run inside every worktree run that produced a diff (e.g. `cargo test`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
+    /// How many times a failing `verify` is handed back to the same worker to fix (0 = never).
+    #[serde(default)]
+    pub verify_retries: u32,
 }
 
 impl Default for DefaultsConfig {
@@ -89,6 +92,7 @@ impl Default for DefaultsConfig {
             isolate_state: true,
             fallback: Vec::new(),
             verify: None,
+            verify_retries: 0,
         }
     }
 }
@@ -271,6 +275,22 @@ prompt_file = "agents/reviewer.md"
         let prompt = cfg.resolve_role_prompt(role).unwrap().unwrap();
         assert!(prompt.contains("# Reviewer"));
         assert!(cfg.pipelines.is_empty());
+    }
+
+    #[test]
+    fn verify_retries_default_to_zero_and_parse_from_defaults() {
+        assert_eq!(DefaultsConfig::default().verify_retries, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("freemux.toml");
+        std::fs::write(
+            &toml_path,
+            "[defaults]\nverify = \"cargo test\"\nverify_retries = 2\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(Some(&toml_path)).unwrap();
+        assert_eq!(cfg.defaults.verify.as_deref(), Some("cargo test"));
+        assert_eq!(cfg.defaults.verify_retries, 2);
     }
 
     #[test]
