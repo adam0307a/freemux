@@ -53,6 +53,18 @@ struct Cli {
     command: Option<Commands>,
 }
 
+/// Session import depth picked by the `--full` and `--history` flags (Chat only without either).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn context_mode(full: bool, history: bool) -> ContextMode {
+    if history {
+        ContextMode::FullHistory
+    } else if full {
+        ContextMode::FullTrace
+    } else {
+        ContextMode::ChatOnly
+    }
+}
+
 #[derive(Subcommand, Debug)]
 // `Run` carries every CLI flag inline; boxing it would only complicate the clap derive.
 #[allow(clippy::large_enum_variant)]
@@ -207,6 +219,9 @@ enum Commands {
         /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
         #[arg(long)]
         full: bool,
+        /// Like --full with nothing cut (Full history); the context can be very large
+        #[arg(long, conflicts_with = "full")]
+        history: bool,
         /// Attach the untouched raw session log file instead of clean Markdown
         #[arg(long)]
         raw: bool,
@@ -226,6 +241,9 @@ enum Commands {
         /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
         #[arg(long)]
         full: bool,
+        /// Like --full with nothing cut (Full history); the context can be very large
+        #[arg(long, conflicts_with = "full")]
+        history: bool,
         /// Attach the untouched raw transcript file instead of clean Markdown
         #[arg(long)]
         raw: bool,
@@ -569,16 +587,13 @@ pub async fn run(entry: Entry) -> Result<()> {
             session,
             cwd,
             full,
+            history,
             raw,
         }) => {
             #[cfg(feature = "tui")]
             {
                 let cfg = AppConfig::load(config.as_deref())?;
-                let mode = if full {
-                    ContextMode::FullTrace
-                } else {
-                    ContextMode::ChatOnly
-                };
+                let mode = context_mode(full, history);
                 let initial = if let Some(ide) = attach {
                     let found = find_session(ide, session.as_deref())?;
                     let ctx_path = export_session_context(&found, mode, raw)?;
@@ -608,7 +623,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (config, attach, session, cwd, full, raw);
+                let _ = (config, attach, session, cwd, full, history, raw);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
@@ -620,6 +635,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             config,
             cwd,
             full,
+            history,
             raw,
             list,
             json: as_json,
@@ -632,11 +648,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             #[cfg(feature = "tui")]
             {
                 let cfg = AppConfig::load(config.as_deref())?;
-                let mode = if full {
-                    ContextMode::FullTrace
-                } else {
-                    ContextMode::ChatOnly
-                };
+                let mode = context_mode(full, history);
                 let found = find_session(ide, session.as_deref())?;
                 let ctx_path = export_session_context(&found, mode, raw)?;
                 let initial = crate::tui::StartupAttach {
@@ -655,7 +667,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (ide, session, config, cwd, full, raw);
+                let _ = (ide, session, config, cwd, full, history, raw);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
@@ -980,6 +992,20 @@ mod tests {
     #[test]
     fn fmx_without_args_opens_tui() {
         assert!(matches!(parse_fmx(&["fmx"]).command, Some(Commands::Tui { .. })));
+    }
+
+    #[test]
+    fn history_flag_selects_full_history_and_excludes_full() {
+        match parse_fmx(&["fmx", "--history"]).command {
+            Some(Commands::Tui { full, history, .. }) => {
+                assert_eq!(context_mode(full, history), ContextMode::FullHistory);
+            }
+            other => panic!("expected Tui, got {other:?}"),
+        }
+        assert_eq!(context_mode(true, false), ContextMode::FullTrace);
+        assert_eq!(context_mode(false, false), ContextMode::ChatOnly);
+        let both = ["freemux", "attach", "claude", "--full", "--history"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]

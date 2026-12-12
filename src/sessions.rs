@@ -172,6 +172,8 @@ pub enum ContextMode {
     ChatOnly,
     /// User and Assistant messages PLUS tool calls and condensed tool outputs (still clean & redacted).
     FullTrace,
+    /// Everything `FullTrace` holds with nothing cut: no per-entry cap and no total budget.
+    FullHistory,
 }
 
 impl ContextMode {
@@ -179,6 +181,7 @@ impl ContextMode {
         match self {
             ContextMode::ChatOnly => "Chat only",
             ContextMode::FullTrace => "Full trace",
+            ContextMode::FullHistory => "Full history",
         }
     }
 
@@ -186,13 +189,15 @@ impl ContextMode {
         match self {
             ContextMode::ChatOnly => "chat",
             ContextMode::FullTrace => "full",
+            ContextMode::FullHistory => "history",
         }
     }
 
     pub const fn toggle(self) -> Self {
         match self {
             ContextMode::ChatOnly => ContextMode::FullTrace,
-            ContextMode::FullTrace => ContextMode::ChatOnly,
+            ContextMode::FullTrace => ContextMode::FullHistory,
+            ContextMode::FullHistory => ContextMode::ChatOnly,
         }
     }
 
@@ -200,6 +205,15 @@ impl ContextMode {
         match self {
             ContextMode::ChatOnly => DEFAULT_CONTEXT_MAX_CHARS,
             ContextMode::FullTrace => FULL_TRACE_MAX_CHARS,
+            ContextMode::FullHistory => usize::MAX,
+        }
+    }
+
+    /// Cap for a single entry: `limit` characters, or none in `FullHistory`.
+    pub const fn entry_cap(self, limit: usize) -> usize {
+        match self {
+            ContextMode::FullHistory => usize::MAX,
+            _ => limit,
         }
     }
 }
@@ -207,8 +221,8 @@ impl ContextMode {
 /// Default character budget for extracted `Chat only` Markdown context (~24k tokens).
 /// Fits most full conversations from Turn 1 to the end while staying ~20x smaller than raw JSONL.
 pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 96_000;
-/// Character budget for `Full trace` Markdown context (messages + tool calls/outputs).
-pub const FULL_TRACE_MAX_CHARS: usize = 180_000;
+/// Character budget for `Full trace` Markdown context (~90k tokens; messages + tool calls/outputs).
+pub const FULL_TRACE_MAX_CHARS: usize = 360_000;
 
 /// Discover recent local sessions sorted newest-first, at most `limit` in total (`0` = no cap).
 pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSession> {
@@ -348,7 +362,7 @@ pub fn find_session(ide: IdeKind, query: Option<&str>) -> Result<IdeSession> {
     ))
 }
 
-/// Export a clean, redacted Markdown context snapshot (`ChatOnly` or `FullTrace`),
+/// Export a clean, redacted Markdown context snapshot in the given [`ContextMode`],
 /// or return the untouched raw log file when `raw == true`.
 pub fn export_session_context(
     session: &IdeSession,
@@ -381,14 +395,15 @@ pub fn export_session_context(
     Ok(out_path)
 }
 
-/// Extract clean turns (`ChatOnly` or `FullTrace`) from a session file into Markdown (0 LLM calls).
+/// Extract clean turns, as much as `mode` asks for, from a session file into Markdown (0 LLM calls).
 pub fn extract_clean_markdown(
     session: &IdeSession,
     mode: ContextMode,
     max_chars: usize,
 ) -> Result<String> {
     if session.ide == IdeKind::Freemux {
-        let thread = crate::memory::FreemuxThread::load_from_file(&session.source_path)?;
+        let mut thread = crate::memory::FreemuxThread::load_from_file(&session.source_path)?;
+        thread.uncut = mode == ContextMode::FullHistory;
         return Ok(crate::memory::render_memory_markdown(
             &thread,
             None,
@@ -402,14 +417,23 @@ pub fn extract_clean_markdown(
         let turns = cli::turns(session, mode)?;
         return Ok(format_turns_markdown(session, mode, &turns, max_chars));
     }
-    let content = fs::read_to_string(&session.source_path).with_context(|| {
-        format!(
-            "Failed to read session log {}",
-            session.source_path.display()
-        )
-    })?;
+    let log = log_to_read(session, mode);
+    let content = fs::read_to_string(&log)
+        .with_context(|| format!("Failed to read session log {}", log.display()))?;
     let turns = parse_turns_with_mode(session.ide, &content, mode);
     Ok(format_turns_markdown(session, mode, &turns, max_chars))
+}
+
+/// Antigravity cuts long entries out of `transcript.jsonl` and keeps them whole in a second
+/// log next to it, which `FullHistory` reads when it is there.
+fn log_to_read(session: &IdeSession, mode: ContextMode) -> PathBuf {
+    if session.ide == IdeKind::Antigravity && mode == ContextMode::FullHistory {
+        let whole = session.source_path.with_file_name("transcript_full.jsonl");
+        if fs::metadata(&whole).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return whole;
+        }
+    }
+    session.source_path.clone()
 }
 
 /// Format a human-friendly relative age string (`just now`, `4m ago`, `2h ago`, `3d ago`).
@@ -867,15 +891,17 @@ pub fn parse_turns_with_mode(ide: IdeKind, raw: &str, mode: ContextMode) -> Vec<
                     turns.push(turn);
                 }
             }
-            ContextMode::FullTrace => {
-                parse_full_trace_turns(ide, &v, &mut turns);
+            ContextMode::FullTrace | ContextMode::FullHistory => {
+                parse_full_trace_turns(ide, &v, mode, &mut turns);
             }
         }
     }
     turns
 }
 
-fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
+fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut Vec<Turn>) {
+    let input_cap = mode.entry_cap(240);
+    let output_cap = mode.entry_cap(900);
     match ide {
         IdeKind::Antigravity => {
             if let Some(turn) = parse_antigravity_turn(v) {
@@ -894,7 +920,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                                 let args = c
                                     .get("args")
                                     .or_else(|| c.get("arguments"))
-                                    .map(|a| truncate_chars(&a.to_string(), 240))
+                                    .map(|a| truncate_chars(&a.to_string(), input_cap))
                                     .unwrap_or_default();
                                 if args.is_empty() {
                                     Some(format!("- `{name}`"))
@@ -917,7 +943,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                         if !trimmed.is_empty() {
                             out.push(Turn {
                                 role: "Tool Output",
-                                text: truncate_chars(trimmed, 900),
+                                text: truncate_chars(trimmed, output_cap),
                             });
                         }
                     }
@@ -943,7 +969,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                             let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let input = item
                                 .get("input")
-                                .map(|i| truncate_chars(&i.to_string(), 240))
+                                .map(|i| truncate_chars(&i.to_string(), input_cap))
                                 .unwrap_or_default();
                             out.push(Turn {
                                 role: "Tool",
@@ -959,7 +985,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                             if !trimmed.is_empty() {
                                 out.push(Turn {
                                     role: "Tool Output",
-                                    text: truncate_chars(trimmed, 900),
+                                    text: truncate_chars(trimmed, output_cap),
                                 });
                             }
                         }
@@ -983,7 +1009,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                             .get("arguments")
                             .or_else(|| payload.get("input"))
                             .and_then(Value::as_str)
-                            .map(|s| truncate_chars(s, 240))
+                            .map(|s| truncate_chars(s, input_cap))
                             .unwrap_or_default();
                         out.push(Turn {
                             role: "Tool",
@@ -996,7 +1022,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                             if !trimmed.is_empty() {
                                 out.push(Turn {
                                     role: "Tool Output",
-                                    text: truncate_chars(trimmed, 900),
+                                    text: truncate_chars(trimmed, output_cap),
                                 });
                             }
                         }
@@ -1229,6 +1255,12 @@ fn format_turns_markdown(
         header.push_str(&format!("- Workspace: {cwd}\n"));
     }
 
+    if mode == ContextMode::FullHistory {
+        header.push_str(
+            "- Nothing is cut, so this file can be large: the latest entries are at the END.\n",
+        );
+    }
+
     if turns.is_empty() {
         header.push_str("\n(No turns found in this session log.)\n");
         return header;
@@ -1239,7 +1271,7 @@ fn format_turns_markdown(
         .enumerate()
         .map(|(idx, turn)| {
             let redacted = redact_secrets(&turn.text);
-            let body = truncate_chars(&redacted, MAX_SINGLE_TURN);
+            let body = truncate_chars(&redacted, mode.entry_cap(MAX_SINGLE_TURN));
             format!("## {}. {}\n{}\n\n", idx + 1, turn.role, body)
         })
         .collect();
@@ -1249,6 +1281,7 @@ fn format_turns_markdown(
     let mode_note = match mode {
         ContextMode::ChatOnly => "messages only; tool outputs stripped; secrets redacted",
         ContextMode::FullTrace => "messages + tool calls & condensed outputs; secrets redacted",
+        ContextMode::FullHistory => "messages + tool calls & full outputs; secrets redacted",
     };
 
     if total_len <= budget {
@@ -1376,6 +1409,125 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn session_at(ide: IdeKind, source_path: PathBuf) -> IdeSession {
+        IdeSession {
+            ide,
+            id: "s".into(),
+            short_id: "s".into(),
+            title: "t".into(),
+            cwd: None,
+            source_path,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn the_mode_toggle_cycles_through_all_three() {
+        let mut mode = ContextMode::ChatOnly;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(mode.label());
+            mode = mode.toggle();
+        }
+        assert_eq!(seen, ["Chat only", "Full trace", "Full history", "Chat only"]);
+    }
+
+    #[test]
+    fn full_history_keeps_every_entry_whole_and_still_redacts() {
+        // Longer than every per-entry cap (240 arguments, 900 output, 4,000 message) and,
+        // with the filler turns, longer than the Full trace total budget.
+        let long = |n: usize, end: &str| format!("{}{end}", "x".repeat(n));
+        let key = "sk-or-v1-1234567890abcdef1234567890abcdef";
+        let mut lines = vec![
+            json!({"type":"user","message":{"content": format!("{key} {}", long(5_000, "USER_END"))}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","name":"Read","input":{"path": long(500, "ARGS_END")}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","content": long(3_000, "OUTPUT_END")}]}}),
+        ];
+        for _ in 0..100 {
+            lines.push(json!({"type":"assistant","message":{"content": long(4_000, "FILLER_END")}}));
+        }
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let session = session_at(IdeKind::Claude, PathBuf::from("session.jsonl"));
+        let render = |mode: ContextMode| {
+            let turns = parse_turns_with_mode(IdeKind::Claude, &raw, mode);
+            format_turns_markdown(&session, mode, &turns, mode.default_max_chars())
+        };
+
+        let history = render(ContextMode::FullHistory);
+        for end in ["USER_END", "ARGS_END", "OUTPUT_END"] {
+            assert!(history.contains(end), "missing {end}");
+        }
+        assert_eq!(history.matches("FILLER_END").count(), 100);
+        assert!(history.contains("Entries included: all 103"));
+        assert!(history.contains("latest entries are at the END"));
+        assert!(!history.contains('…'));
+        assert!(history.contains("[REDACTED]") && !history.contains(key));
+
+        let trace = render(ContextMode::FullTrace);
+        assert!(!trace.contains("ARGS_END") && !trace.contains("OUTPUT_END"));
+        assert!(trace.contains("earlier middle entries omitted"));
+        assert!(!trace.contains("latest entries are at the END"));
+    }
+
+    #[test]
+    fn full_history_reads_the_uncut_antigravity_log() {
+        let home = tempfile::tempdir().unwrap();
+        let logs = home.path().join("logs");
+        let short = write_lines(
+            logs.join("transcript.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"start <truncated 9 bytes>\"}\n",
+        );
+        let whole = write_lines(
+            logs.join("transcript_full.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"start and the end\"}\n",
+        );
+        let session = session_at(IdeKind::Antigravity, short);
+        let md = |mode: ContextMode| {
+            extract_clean_markdown(&session, mode, mode.default_max_chars()).unwrap()
+        };
+
+        assert!(md(ContextMode::FullHistory).contains("start and the end"));
+        assert!(md(ContextMode::ChatOnly).contains("<truncated 9 bytes>"));
+        // Without the full log the short one is still better than nothing.
+        fs::remove_file(whole).unwrap();
+        assert!(md(ContextMode::FullHistory).contains("<truncated 9 bytes>"));
+    }
+
+    #[test]
+    fn full_history_of_a_freemux_thread_is_not_cut() {
+        let home = tempfile::tempdir().unwrap();
+        let mut body = format!(
+            "{}\n",
+            json!({"type":"thread","id":"mux_long","title":"t","created_unix":1})
+        );
+        // Over the per-result cap (8,000) and, together, over the thread budget (48k).
+        for i in 0..8 {
+            let turn = json!({"type":"turn","ts_unix":i,"backend":"codex","status":"success",
+                "prompt":"go","result": format!("{}RESULT_END_{i}", "y".repeat(9_000))});
+            body.push_str(&format!("{turn}\n"));
+        }
+        let failed = json!({"type":"turn","ts_unix":9,"backend":"codex","status":"failed",
+            "prompt":"go","result": format!("{}FAILED_END", "z".repeat(900))});
+        body.push_str(&format!("{failed}\n"));
+        let path = write_lines(home.path().join("mux_long.jsonl"), &body);
+        let session = session_at(IdeKind::Freemux, path);
+
+        let md = extract_clean_markdown(&session, ContextMode::FullHistory, usize::MAX).unwrap();
+        for i in 0..8 {
+            assert!(md.contains(&format!("RESULT_END_{i}")), "turn {i} was cut");
+        }
+        assert!(md.contains("FAILED_END"));
+        assert!(!md.contains('…'));
+
+        let chat = extract_clean_markdown(&session, ContextMode::ChatOnly, 10_000).unwrap();
+        assert!(chat.contains("omitted to stay within context budget"));
+        assert!(!chat.contains("FAILED_END"));
+    }
 
     fn write_lines(path: PathBuf, lines: &str) -> PathBuf {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1646,5 +1798,45 @@ hello from copilot"), "{md}");
         assert!(md.contains("Base IDE chat body"));
         assert!(md.contains("## Active freemux Thread"));
         assert!(md.contains("Now finish step 2"));
+    }
+
+    #[test]
+    fn full_trace_budget_keeps_a_long_session_whole_while_chat_only_stays_tight() {
+        let session = IdeSession {
+            ide: IdeKind::Antigravity,
+            id: "long-session".into(),
+            short_id: "long".into(),
+            title: "Long session".into(),
+            cwd: None,
+            source_path: PathBuf::from("transcript.jsonl"),
+            modified_unix: 0,
+            size_bytes: 0,
+        };
+        // ~280k characters: above the old 180k Full trace cap, below the new one.
+        let turns: Vec<Turn> = (0..70)
+            .map(|i| Turn {
+                role: if i % 2 == 0 { "User" } else { "Assistant" },
+                text: "x".repeat(4_000),
+            })
+            .collect();
+
+        assert_eq!(ContextMode::FullTrace.default_max_chars(), 360_000);
+        assert_eq!(ContextMode::ChatOnly.default_max_chars(), 96_000);
+
+        let full = format_turns_markdown(
+            &session,
+            ContextMode::FullTrace,
+            &turns,
+            ContextMode::FullTrace.default_max_chars(),
+        );
+        assert!(full.contains("Entries included: all 70"), "{}", &full[..300]);
+
+        let chat = format_turns_markdown(
+            &session,
+            ContextMode::ChatOnly,
+            &turns,
+            ContextMode::ChatOnly.default_max_chars(),
+        );
+        assert!(chat.contains("Entries included: first"), "{}", &chat[..300]);
     }
 }

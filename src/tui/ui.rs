@@ -307,7 +307,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("type", "search"),
             ("↑↓", "select"),
             ("F2", "IDE filter"),
-            ("F3", "Chat/Full"),
+            ("F3", "Mode"),
             ("F4", "project/time"),
             ("Enter", "attach"),
             ("Tab", "preview"),
@@ -356,6 +356,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                     &[("d", "confirm delete"), ("Esc", "cancel")]
                 } else {
                     &[
+                        ("Tab", "list/detail"),
                         ("n", "new"),
                         ("t", "templates"),
                         ("i", "import .md"),
@@ -436,11 +437,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
             Tab::History => &[
                 ("↑↓", "select"),
+                ("Tab", "list/detail"),
                 ("s", "continue session"),
                 ("w", "export .md"),
                 ("Ctrl+G", "session"),
                 ("F7", "theme"),
-                ("Tab", "detail"),
                 ("q", "quit"),
             ],
         }
@@ -716,8 +717,18 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
 
-    let mut mode_spans = vec![Span::styled(" Mode (F3): ", Style::default().fg(th().dim))];
-    for mode in [ContextMode::ChatOnly, ContextMode::FullTrace] {
+    // Narrow screens keep every choice by naming just the keys.
+    let (mode_head, view_head) = if top_rows[1].width < 96 {
+        (" F3: ", " F4: ")
+    } else {
+        (" Mode (F3): ", " View (F4): ")
+    };
+    let mut mode_spans = vec![Span::styled(mode_head, Style::default().fg(th().dim))];
+    for mode in [
+        ContextMode::ChatOnly,
+        ContextMode::FullTrace,
+        ContextMode::FullHistory,
+    ] {
         let active = picker.mode == mode;
         let style = if active {
             Style::default()
@@ -730,7 +741,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         mode_spans.push(Span::styled(format!(" {} ", mode.label()), style));
         mode_spans.push(Span::raw(" "));
     }
-    mode_spans.push(Span::styled(" View (F4): ", Style::default().fg(th().dim)));
+    mode_spans.push(Span::styled(view_head, Style::default().fg(th().dim)));
     for (grouped, label) in [(true, " By project "), (false, " By time ")] {
         let style = if picker.grouped == grouped {
             Style::default()
@@ -900,7 +911,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
             Line::from(Span::styled(l.to_string(), style))
         })
         .collect();
-    let export_bytes = picker.preview_text.len() as u64;
+    let export_bytes = picker.preview_bytes;
     let preview_title = match picker.selected_session() {
         Some(sess) => format!(
             " Preview · {} · {} ({}) · raw {} (F3/Enter) ",
@@ -3903,6 +3914,20 @@ mod tests {
         assert!(!filter.contains("Antigravity") && !filter.contains("Cline"), "{filter}");
         assert!(text.contains("[OPC]") && text.contains("[KLO]"), "{text}");
         assert!(text.contains("Mode (F3)") && text.contains("(2/2)"), "{text}");
+        assert!(text.contains("Full history"), "{text}");
+    }
+
+    #[test]
+    fn session_picker_mode_row_keeps_every_choice_on_a_narrow_terminal() {
+        let mut app = test_app();
+        app.session_picker = Some(super::super::app::SessionPicker::from_sessions(
+            None,
+            vec![picker_session(IdeKind::Kilo, "bb22")],
+        ));
+        let text = render(&mut app, 80, 30);
+        for choice in ["Chat only", "Full trace", "Full history", "By project", "By time"] {
+            assert!(text.contains(choice), "{choice} is cut off: {text}");
+        }
     }
 
     #[test]

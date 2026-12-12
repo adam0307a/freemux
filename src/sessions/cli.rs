@@ -80,7 +80,7 @@ pub(super) fn scan(kind: IdeKind, roots: &Roots, max: usize) -> Vec<IdeSession> 
 /// Conversation turns of a worker CLI session, read fresh from its store.
 pub(super) fn turns(session: &IdeSession, mode: ContextMode) -> Result<Vec<Turn>> {
     let mut out = Turns {
-        full: mode == ContextMode::FullTrace,
+        mode,
         list: Vec::new(),
     };
     let path = &session.source_path;
@@ -103,7 +103,7 @@ pub(super) fn turns(session: &IdeSession, mode: ContextMode) -> Result<Vec<Turn>
 // ----- shared helpers -------------------------------------------------------
 
 struct Turns {
-    full: bool,
+    mode: ContextMode,
     list: Vec<Turn>,
 }
 
@@ -119,24 +119,26 @@ impl Turns {
     }
 
     fn tool(&mut self, name: &Value, input: &Value) {
-        if !self.full {
+        if self.mode == ContextMode::ChatOnly {
             return;
         }
+        let cap = self.mode.entry_cap(240);
         let name = name.as_str().unwrap_or("tool");
         let input = match input {
             Value::Null => String::new(),
-            Value::String(s) => truncate_chars(s, 240),
-            other => truncate_chars(&other.to_string(), 240),
+            Value::String(s) => truncate_chars(s, cap),
+            other => truncate_chars(&other.to_string(), cap),
         };
         self.push("Tool", format!("`{name}` {input}"));
     }
 
     fn output(&mut self, content: &Value) {
-        if !self.full {
+        if self.mode == ContextMode::ChatOnly {
             return;
         }
         let text = text_of(content);
-        self.push("Tool Output", truncate_chars(text.trim(), 900));
+        let cap = self.mode.entry_cap(900);
+        self.push("Tool Output", truncate_chars(text.trim(), cap));
     }
 }
 
@@ -682,7 +684,7 @@ fn scan_kiro(roots: &Roots, max: usize) -> Vec<IdeSession> {
 fn first_kiro_prompt(path: &Path) -> Option<String> {
     json_lines(path).ok()?.find_map(|v| {
         let mut turns = Turns {
-            full: false,
+            mode: ContextMode::ChatOnly,
             list: Vec::new(),
         };
         kiro_record(&v, &mut turns);
@@ -787,7 +789,7 @@ fn peek_deepseek(path: &Path) -> Option<(String, Option<String>)> {
             "session/title" => title = non_empty(&v["data"]["title"]).or(title),
             "user/message" => {
                 let mut turns = Turns {
-                    full: false,
+                    mode: ContextMode::ChatOnly,
                     list: Vec::new(),
                 };
                 deepseek_record(&v, &mut turns);
@@ -1008,6 +1010,29 @@ mod tests {
         assert_eq!(said(&chat), [("User", "why does login fail"), ("Assistant", "token expired")]);
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&full), ["User", "Tool", "Tool Output", "Assistant"]);
+    }
+
+    #[test]
+    fn full_history_keeps_worker_cli_tool_io_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let dir = home.path().join(".cline").join("data").join("sessions").join("a1");
+        let path = format!("{}ARGS_END", "x".repeat(500));
+        let output = format!("{}OUTPUT_END", "y".repeat(3_000));
+        write(&dir.join("a1.json"), &json!({"session_id":"a1","cwd":"E:/proj","prompt":"go","metadata":{}}).to_string());
+        write(&dir.join("a1.messages.json"), &json!({"messages":[
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_use","name":"read_file","input":{"path": path}}]},
+            {"role":"user","content":[{"type":"tool_result","content": output}]}
+        ]}).to_string());
+
+        let found = scan(IdeKind::Cline, &roots, 10);
+        let history = turns(&found[0], ContextMode::FullHistory).unwrap();
+        assert_eq!(roles(&history), ["User", "Tool", "Tool Output"]);
+        assert!(history[1].text.contains("ARGS_END"));
+        assert!(history[2].text.ends_with("OUTPUT_END"));
+        let trace = turns(&found[0], ContextMode::FullTrace).unwrap();
+        assert!(!trace[1].text.contains("ARGS_END") && !trace[2].text.contains("OUTPUT_END"));
     }
 
     #[test]

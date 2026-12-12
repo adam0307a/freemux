@@ -567,6 +567,10 @@ pub enum ListRow {
     Session(usize),
 }
 
+/// Longest Full history preview drawn. A whole session can run to megabytes and every frame
+/// walks the preview; attaching still writes all of it.
+const PREVIEW_MAX_CHARS: usize = 200_000;
+
 /// Interactive `Ctrl+G` modal for searching & picking a local IDE, freemux or agent CLI session.
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
@@ -583,6 +587,8 @@ pub struct SessionPicker {
     pub preview_scroll: usize,
     pub preview_cache_id: Option<String>,
     pub preview_text: String,
+    /// Size of the context `Enter` would attach, which a cut preview is smaller than.
+    pub preview_bytes: u64,
     /// Set while a background disk scan for sessions is running (drives the loading spinner).
     pub loading_since: Option<Instant>,
     /// Id of the scan whose results this picker is waiting for.
@@ -614,6 +620,7 @@ impl SessionPicker {
             preview_scroll: 0,
             preview_cache_id: None,
             preview_text: String::new(),
+            preview_bytes: 0,
             loading_since: None,
             load_id: 0,
             moved: false,
@@ -848,6 +855,7 @@ impl SessionPicker {
         let Some(sess) = self.selected_session().cloned() else {
             self.preview_cache_id = None;
             self.preview_text = "No matching local IDE sessions found.".to_string();
+            self.preview_bytes = 0;
             return;
         };
         let key = format!("{}:{}:{}", sess.ide.slug(), sess.id, self.mode.short_tag());
@@ -859,6 +867,14 @@ impl SessionPicker {
                 Ok(md) => md,
                 Err(err) => format!("Failed to preview session: {err}"),
             };
+        self.preview_bytes = self.preview_text.len() as u64;
+        if self.mode == ContextMode::FullHistory
+            && let Some((cut, _)) = self.preview_text.char_indices().nth(PREVIEW_MAX_CHARS)
+        {
+            self.preview_text.truncate(cut);
+            self.preview_text
+                .push_str("\n\n_(Preview cut here. Enter attaches the whole file.)_");
+        }
         self.preview_cache_id = Some(key);
     }
 }
@@ -3101,7 +3117,8 @@ impl App {
         // Selecting a saved [MUX] thread resumes it directly as the active cross-CLI freemux thread.
         if sess.ide == IdeKind::Freemux {
             match FreemuxThread::load_from_file(&sess.source_path) {
-                Ok(loaded) => {
+                Ok(mut loaded) => {
+                    loaded.uncut = mode == ContextMode::FullHistory;
                     if let Some(cwd) = &loaded.cwd
                         && Path::new(cwd).is_dir()
                     {
@@ -5035,6 +5052,60 @@ mod tests {
         assert!(!app.show_thinking);
         app.handle_key(key(KeyCode::F(8)));
         assert!(app.show_thinking);
+    }
+
+    #[test]
+    fn a_long_full_history_preview_is_cut_but_reports_its_real_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("long.jsonl");
+        let line = serde_json::json!({"type":"user","message":{"content":"z".repeat(300_000)}});
+        std::fs::write(&log, format!("{line}\n")).unwrap();
+        let mut picker = SessionPicker::from_sessions(
+            None,
+            vec![IdeSession {
+                ide: IdeKind::Claude,
+                id: "long".into(),
+                short_id: "long".into(),
+                title: "Long".into(),
+                cwd: None,
+                source_path: log,
+                modified_unix: 0,
+                size_bytes: 0,
+            }],
+        );
+        picker.toggle_mode();
+        picker.toggle_mode();
+        assert_eq!(picker.mode, ContextMode::FullHistory);
+        assert!(picker.preview_bytes > 300_000, "{}", picker.preview_bytes);
+        assert!(picker.preview_text.len() < 201_000, "{}", picker.preview_text.len());
+        assert!(picker.preview_text.contains("Preview cut here"));
+    }
+
+    #[test]
+    fn resuming_a_thread_in_full_history_stops_its_memory_being_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mux_r.jsonl");
+        let header = serde_json::json!({"type":"thread","id":"mux_r","title":"t","created_unix":1});
+        std::fs::write(&path, format!("{header}\n")).unwrap();
+        let session = IdeSession {
+            ide: IdeKind::Freemux,
+            id: "mux_r".into(),
+            short_id: "mux_r".into(),
+            title: "t".into(),
+            cwd: None,
+            source_path: path,
+            modified_unix: 0,
+            size_bytes: 0,
+        };
+        let mut app = test_app();
+        for (mode, uncut) in [(ContextMode::FullHistory, true), (ContextMode::ChatOnly, false)] {
+            let mut picker = SessionPicker::from_sessions(None, vec![session.clone()]);
+            picker.mode = mode;
+            app.session_picker = Some(picker);
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.thread.id, "mux_r");
+            assert_eq!(app.thread.uncut, uncut);
+        }
     }
 
     #[test]

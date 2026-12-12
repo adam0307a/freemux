@@ -99,6 +99,8 @@ pub struct FreemuxThread {
     pub created_unix: u64,
     pub base_session: Option<ImportedSessionSnapshot>,
     pub turns: Vec<ThreadTurn>,
+    /// Set for a thread taken in Full history: it is rendered without any cap. Not persisted.
+    pub uncut: bool,
     persisted_header: bool,
     persisted_base_session: bool,
 }
@@ -113,6 +115,7 @@ impl FreemuxThread {
             created_unix: now_unix(),
             base_session: None,
             turns: Vec::new(),
+            uncut: false,
             persisted_header: false,
             persisted_base_session: false,
         }
@@ -289,6 +292,7 @@ impl FreemuxThread {
             created_unix,
             base_session,
             turns,
+            uncut: false,
             persisted_header: true,
             persisted_base_session: has_base,
         })
@@ -348,6 +352,13 @@ pub fn render_memory_markdown(
         "Use this shared conversation history across backends to continue seamlessly without asking the user to repeat themselves.\n\n",
     );
 
+    let cap = |limit: usize| if thread.uncut { usize::MAX } else { limit };
+    if thread.uncut {
+        out.push_str(
+            "Nothing is cut, so this file can be large: the latest entries are at the END.\n\n",
+        );
+    }
+
     if let Some(notes) = proj {
         out.push_str("## Project Memory (`.freemux/memory.md`)\n\n");
         out.push_str(&notes);
@@ -395,8 +406,8 @@ pub fn render_memory_markdown(
                     .filter(|m| !m.trim().is_empty())
                     .map(|m| format!(" · {m}"))
                     .unwrap_or_default();
-                let p = truncate_chars(&t.prompt, MAX_TURN_PROMPT_CHARS);
-                let r = truncate_chars(&t.result, MAX_TURN_RESULT_CHARS);
+                let p = truncate_chars(&t.prompt, cap(MAX_TURN_PROMPT_CHARS));
+                let r = truncate_chars(&t.result, cap(MAX_TURN_RESULT_CHARS));
                 format!(
                     "### Turn #{} ({}{})\n**User:**\n{}\n\n**Assistant ({}):**\n{}\n",
                     i + 1,
@@ -410,7 +421,7 @@ pub fn render_memory_markdown(
             .collect();
 
         let total_chars: usize = formatted.iter().map(String::len).sum();
-        if total_chars <= MAX_THREAD_CONTEXT_CHARS {
+        if total_chars <= cap(MAX_THREAD_CONTEXT_CHARS) {
             out.push_str(&formatted.join("\n"));
         } else {
             // Keep Turn #1 for initial goal + as many recent turns as fit.
@@ -444,7 +455,7 @@ pub fn render_memory_markdown(
 
     if !failed_turns.is_empty() {
         out.push_str("\n## Failed attempts (do not retry as-is)\n\n");
-        let skip = failed_turns.len().saturating_sub(MAX_FAILED_ATTEMPTS);
+        let skip = failed_turns.len().saturating_sub(cap(MAX_FAILED_ATTEMPTS));
         for t in &failed_turns[skip..] {
             let model_part = t
                 .model
@@ -457,8 +468,8 @@ pub fn render_memory_markdown(
                 t.backend,
                 model_part,
                 t.status,
-                one_line(&t.prompt, MAX_FAILED_PROMPT_CHARS),
-                one_line(&t.result, MAX_FAILED_RESULT_CHARS),
+                one_line(&t.prompt, cap(MAX_FAILED_PROMPT_CHARS)),
+                one_line(&t.result, cap(MAX_FAILED_RESULT_CHARS)),
             ));
         }
     }
@@ -487,7 +498,11 @@ pub fn estimate_memory_bytes(thread: &FreemuxThread, cwd: &Path, mode: MemoryMod
             .iter()
             .map(|t| (t.prompt.len() + t.result.len() + 80) as u64)
             .sum();
-        sum.min(MAX_THREAD_CONTEXT_CHARS as u64)
+        if thread.uncut {
+            sum
+        } else {
+            sum.min(MAX_THREAD_CONTEXT_CHARS as u64)
+        }
     };
     let proj_bytes: u64 = if mode == MemoryMode::ThreadAndProject {
         fs::metadata(project_memory_path(cwd))

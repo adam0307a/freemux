@@ -57,7 +57,7 @@ fmx            # shortcut for `freemux tui`
 > **Agent can't run a command or edit a file?** Runs start `read-only`. Set `Permission` to `safe-edit` on the `F3 Run` tab (`yolo` removes all limits, use with care). The TUI shows what the selected mode allows and remembers your choice; CLI and MCP defaults are unchanged.
 
 - **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, or **Antigravity CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
-- **Continue any chat with 0 credits (`Ctrl+G`):** Attach a recent session from **Antigravity**, **Claude Code**, **Codex**, **OpenCode**, **Kilo**, **Cline**, **Copilot**, **Devin**, **Kiro**, or **DeepSeek Harness** directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
+- **Continue any chat with 0 credits (`Ctrl+G`):** Attach a recent session from **Antigravity**, **Claude Code**, **Codex**, **OpenCode**, **Kilo**, **Cline**, **Copilot**, **Devin**, **Kiro**, or **DeepSeek Harness** directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` / `Full trace` / `Full history` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
 - **Attach files & screenshots effortlessly:** Type `@` inside `Prompt` or `Files` for fuzzy file/image autocomplete, drag-and-drop paths, or press `Alt+V` / `Ctrl+V` to paste a clipboard screenshot (`Win+Shift+S`).
 - **One-shot CLI without even opening the TUI:**
   ```bash
@@ -174,9 +174,10 @@ Anyone who can open this terminal can run commands as that user and use your ins
 | --- | --- |
 | `F1`–`F4` / `Alt+1`–`Alt+4` | Switch tab |
 | `Tab` / `Shift+Tab` / `↑` `↓` | Move between fields (inside multi-line `Prompt`, `↑` `↓` move the cursor) |
+| `Tab` / `Shift+Tab` (on `F2 Roles`, `F4 History`) | Switch between the list and detail panes |
 | `←` `→` or `Space` | Cycle selector fields (`Role`, `Backend`, `Permission`) |
 | `@` (in `Files` or `Prompt`) | Open fuzzy file & image picker for `Cwd` (`[IMG]` badges, `↑` `↓` / mouse scroll, `Enter`/`Tab` attach) |
-| `Ctrl+G` | Open **Attach IDE Session** picker (IDE, `freemux` and agent CLI sessions; only sources found on this machine are listed) — `F2` filter source, `F3`/`Ctrl+O` toggle `Chat only` vs `Full trace`, `F4` toggle grouping by project vs newest first, `Enter` attach with 0 IDE credits |
+| `Ctrl+G` | Open **Attach IDE Session** picker (IDE, `freemux` and agent CLI sessions; only sources found on this machine are listed) — `F2` filter source, `F3`/`Ctrl+O` cycle `Chat only` → `Full trace` → `Full history` (nothing cut; can be very large — CLI: `--history`), `F4` toggle grouping by project vs newest first, `Enter` attach with 0 IDE credits |
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
 | `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
 | `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
