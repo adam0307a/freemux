@@ -714,6 +714,11 @@ pub fn permission_file_path() -> Option<PathBuf> {
     theme_file_path().map(|p| p.with_file_name("permission"))
 }
 
+/// Where the TUI remembers the memory mode, next to the theme file.
+pub fn memory_mode_file_path() -> Option<PathBuf> {
+    theme_file_path().map(|p| p.with_file_name("memory_mode"))
+}
+
 /// Loads the saved theme from disk, falling back to [`ThemeKind::TokyoNight`].
 pub fn load_saved_theme() -> ThemeKind {
     theme_file_path()

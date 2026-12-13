@@ -1076,6 +1076,7 @@ pub struct App {
     pub diff_modal: Option<DiffModal>,
     pub ide_context: Option<AttachedIdeContext>,
     pub memory_mode: MemoryMode,
+    memory_mode_path: Option<PathBuf>,
     pub thread: FreemuxThread,
     pub session: TextInput,
     pub prompt: TextArea,
@@ -1190,6 +1191,7 @@ impl App {
             diff_modal: None,
             ide_context: None,
             memory_mode: MemoryMode::Thread,
+            memory_mode_path: None,
             thread: FreemuxThread::new(if cwd.is_empty() { None } else { Some(cwd.clone()) }),
             session: TextInput::default(),
             prompt: TextArea::default(),
@@ -1223,7 +1225,33 @@ impl App {
         {
             app.restore_permission(path);
         }
+        if !cfg!(test)
+            && let Some(path) = super::theme::memory_mode_file_path()
+        {
+            app.restore_memory_mode(path);
+        }
         app
+    }
+
+    /// Load the remembered memory mode and keep saving later changes there.
+    pub fn restore_memory_mode(&mut self, path: PathBuf) {
+        if let Some(mode) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| MemoryMode::from_slug(&raw))
+        {
+            self.memory_mode = mode;
+        }
+        self.memory_mode_path = Some(path);
+    }
+
+    /// Only the user's own choice is saved; errors are ignored like for the theme.
+    fn remember_memory_mode(&self) {
+        if let Some(path) = &self.memory_mode_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, format!("{}\n", self.memory_mode.slug()));
+        }
     }
 
     /// Load the remembered permission choice and keep saving later changes there.
@@ -1431,7 +1459,10 @@ impl App {
                 }
             }
             FieldId::Worktree => self.worktree_enabled = idx != 0,
-            FieldId::Memory => self.memory_mode = MemoryMode::from_index(idx),
+            FieldId::Memory => {
+                self.memory_mode = MemoryMode::from_index(idx);
+                self.remember_memory_mode();
+            }
             _ => {}
         }
     }
@@ -4917,6 +4948,22 @@ mod tests {
         let cfg = AppConfig::default();
         let (tx, _rx) = mpsc::unbounded_channel();
         App::new(cfg, tx)
+    }
+
+    #[test]
+    fn memory_mode_is_remembered_across_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory_mode");
+
+        let mut app = test_app();
+        app.restore_memory_mode(path.clone());
+        assert_eq!(app.memory_mode, MemoryMode::Thread);
+        app.cycle_selector(FieldId::Memory, 1);
+        assert_eq!(app.memory_mode, MemoryMode::ThreadAndProject);
+
+        let mut next = test_app();
+        next.restore_memory_mode(path);
+        assert_eq!(next.memory_mode, MemoryMode::ThreadAndProject);
     }
 
     #[test]
