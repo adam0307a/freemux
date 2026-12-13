@@ -219,7 +219,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// `canonicalize` on Windows returns `\\?\C:\...` paths; drop the verbatim prefix for local
 /// drive paths so they display normally and work with tools that reject it. UNC
 /// (`\\?\UNC\...`) paths are left untouched.
-fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
     match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
         _ => p,

@@ -1,4 +1,7 @@
 mod backends;
+// Only the TUI attaches memory; headless builds still compile the reader.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+mod claude_context;
 mod config;
 mod mcp;
 mod memory;
