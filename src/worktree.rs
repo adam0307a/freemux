@@ -671,4 +671,45 @@ mod tests {
             "secret-log\n"
         );
     }
+
+    #[test]
+    fn conflicting_apply_preserves_worktree_and_remove_discards_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@freemux.dev"]).unwrap();
+        run_git(repo, &["config", "user.name", "freemux-test"]).unwrap();
+        std::fs::write(repo.join("file.txt"), "line1\n").unwrap();
+        run_git(repo, &["add", "file.txt"]).unwrap();
+        run_git(repo, &["commit", "-m", "init"]).unwrap();
+
+        let handle = create_worktree(repo).unwrap();
+        std::fs::write(handle.worktree_dir.join("file.txt"), "worker-change\n").unwrap();
+        std::fs::write(repo.join("file.txt"), "main-conflict\n").unwrap();
+
+        let err = apply_worktree_changes(&handle.repo_root, &handle.worktree_dir)
+            .expect_err("conflicting apply should fail");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("worktree preserved at"),
+            "unexpected error: {err_msg}"
+        );
+        assert!(handle.worktree_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "main-conflict\n"
+        );
+
+        remove_worktree(&handle.repo_root, &handle.worktree_dir).unwrap();
+        assert!(!handle.worktree_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "main-conflict\n"
+        );
+    }
 }

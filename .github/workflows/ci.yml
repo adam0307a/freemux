@@ -37,3 +37,13 @@ jobs:
         run: cargo check --release --locked
       - name: Check headless build (no-default-features)
         run: cargo check --release --no-default-features --locked
+
+  supply-chain-audit:
+    name: Dependency Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features advisories licenses bans sources

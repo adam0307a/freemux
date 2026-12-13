@@ -27,6 +27,7 @@ Include reproduction steps, the affected version/commit, and impact if known.
 - **MCP caller limits (`freemux serve`):** Host agents calling `run_agent`, `run_chain`, or `run_parallel` over MCP are capped by `[mcp]` in `freemux.toml`:
   - `max_permission = "safe-edit"` by default (rejects `yolo` from MCP callers unless raised explicitly; set `"read-only"` to lock MCP down further). Local CLI and TUI runs remain unrestricted.
   - `allow_verify = true` by default; set `allow_verify = false` to reject caller-supplied `verify` shell commands over MCP while keeping trusted `[defaults] verify` and named `[pipelines.<name>]` `verify` commands working.
+  - `block_sensitive_files = true` by default; blocks MCP callers from attaching obvious secret/credential files (`.env`, `*.pem`, `*.key`, `~/.ssh/*`, `~/.aws/credentials`, `credentials.*`, etc.) while still allowing safe templates such as `.env.example` and source files. Set `false` to opt out.
 - **Fail-closed installer verification:** `scripts/install.ps1` and `scripts/install.sh` download `SHA256SUMS.txt` from the release and abort immediately if checksums cannot be downloaded, matched, or verified.
 
 ---

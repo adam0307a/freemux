@@ -361,12 +361,38 @@ backend = "opencode"
             .contains("allow_verify")
     );
 
-    let bg_start = send_and_recv(
+    let sensitive_err = send_and_recv(
         &mut stdin,
         &mut stdout,
         &json!({
             "jsonrpc": "2.0",
             "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": work_dir.to_string_lossy(),
+                    "files": [".env"]
+                }
+            }
+        }),
+    );
+    assert_eq!(sensitive_err["result"]["isError"], true);
+    assert!(
+        sensitive_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("block_sensitive_files")
+    );
+
+    let bg_start = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
             "method": "tools/call",
             "params": {
                 "name": "run_agent",
@@ -390,7 +416,7 @@ backend = "opencode"
         &mut stdout,
         &json!({
             "jsonrpc": "2.0",
-            "id": 9,
+            "id": 10,
             "method": "tools/call",
             "params": {
                 "name": "job_result",

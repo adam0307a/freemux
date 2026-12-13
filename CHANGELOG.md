@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `[mcp] block_sensitive_files` guardrail (`true` by default) and `is_sensitive_file_path` helper blocking `.env`, private keys, SSH/AWS credentials, and secret config files over MCP while allowing `.env.example` templates and source files.
+- `deny.toml` and a `cargo-deny` supply-chain audit job in `.github/workflows/ci.yml` checking advisories, SPDX licenses, wildcard bans, and crate sources.
 - End-to-end black-box integration tests in `tests/integration.rs` covering CLI subcommands (`doctor`, `list`, `chain --list`, `run` with `--worktree` + `--verify` + `--fallback`, `chain`, `parallel`), dirty worktree diff isolation, and the MCP stdio JSON-RPC server (`[mcp]` guardrails and background `job_result`).
 - GitHub issue & PR templates (`.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`), `CODE_OF_CONDUCT.md`, headless `cargo test --no-default-features --locked` CI execution, and release binary size reporting to `$GITHUB_STEP_SUMMARY`.
 - Dirty worktree snapshot support in `src/worktree.rs`: uncommitted tracked edits and non-ignored untracked files are committed as a detached baseline inside temporary worktrees so workers see current local edits while diffing/applying only the worker's delta.
@@ -21,6 +23,7 @@ All notable changes to this project will be documented in this file.
 - Streamlined `README.md` with a 10-backend capability matrix and linked reference/remote guides under `docs/`.
 
 ### Fixed
+- Eliminated the remaining 4 non-test `.unwrap()` calls in `src/sessions.rs` (zero non-test `.unwrap()` calls across `src/`), and expanded unit test coverage in `src/parallel.rs`, `src/pipeline.rs`, and `src/worktree.rs`.
 - Made SHA256 checksum verification fail-closed in `scripts/install.ps1` (removed warning-only `catch` swallow) and `scripts/install.sh`.
 - Added Unix process-group termination (`process_group(0)` + `kill -KILL -<pgid>`) in `src/process.rs` and `src/backends/opencode_bridge.rs`.
 - Resolved all default, `--no-default-features`, and cross-platform Clippy warnings.

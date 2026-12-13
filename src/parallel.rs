@@ -229,4 +229,51 @@ mod tests {
         drop(tx);
         assert_eq!(res.results[0].status, "cancelled");
     }
+
+    #[tokio::test]
+    async fn empty_task_list_returns_success() {
+        let res = execute_parallel(ParallelRequest {
+            tasks: Vec::new(),
+            max_concurrency: 4,
+            cancel: None,
+        })
+        .await;
+
+        assert_eq!(res.status, "success");
+        assert_eq!(res.succeeded, 0);
+        assert_eq!(res.failed, 0);
+        assert!(res.results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn max_concurrency_zero_clamps_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = execute_parallel(ParallelRequest {
+            tasks: vec![
+                ParallelTask {
+                    label: "a".to_string(),
+                    request: non_git_req(BackendKind::Opencode, dir.path()),
+                },
+                ParallelTask {
+                    label: "b".to_string(),
+                    request: non_git_req(BackendKind::Codex, dir.path()),
+                },
+                ParallelTask {
+                    label: "c".to_string(),
+                    request: non_git_req(BackendKind::Deepseek, dir.path()),
+                },
+            ],
+            max_concurrency: 0,
+            cancel: None,
+        })
+        .await;
+
+        assert_eq!(res.status, "error");
+        assert_eq!(res.succeeded, 0);
+        assert_eq!(res.failed, 3);
+        let labels: Vec<&str> = res.results.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["a", "b", "c"]);
+        let indices: Vec<usize> = res.results.iter().map(|r| r.index).collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+    }
 }

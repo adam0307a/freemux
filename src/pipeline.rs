@@ -738,4 +738,98 @@ mod tests {
             vec![BackendKind::Deepseek, BackendKind::Opencode]
         );
     }
+
+    #[test]
+    fn parse_step_spec_rejects_invalid_and_empty_inputs() {
+        let cfg = sample_config();
+
+        for bad in [
+            "",
+            "   ",
+            "->",
+            " , ",
+            "unknown-cli",
+            "opencode@",
+            "=prompt only",
+            "opencode:invalid-perm",
+        ] {
+            assert!(
+                parse_chain_spec(&cfg, bad).is_err(),
+                "expected invalid chain spec error for {bad:?}"
+            );
+        }
+        assert!(parse_step_spec(&cfg, "").is_err());
+        assert!(parse_step_spec(&cfg, "opencode:not-a-mode").is_err());
+        assert!(parse_step_spec(&cfg, "no-such-agent").is_err());
+    }
+
+    #[test]
+    fn render_step_prompt_handles_multi_step_references_and_missing_diff() {
+        let completed = vec![
+            PipelineStepResult {
+                index: 1,
+                name: "scan".to_string(),
+                backend: BackendKind::Deepseek,
+                agent_name: None,
+                model: None,
+                status: "success".to_string(),
+                execution_time_ms: 500,
+                session_id: None,
+                fallback_from: None,
+                result: "Found bug A".to_string(),
+                stderr_excerpt: None,
+                worktree: None,
+            },
+            PipelineStepResult {
+                index: 2,
+                name: "patch".to_string(),
+                backend: BackendKind::Opencode,
+                agent_name: None,
+                model: None,
+                status: "success".to_string(),
+                execution_time_ms: 800,
+                session_id: None,
+                fallback_from: None,
+                result: "Patched bug A".to_string(),
+                stderr_excerpt: None,
+                worktree: Some(WorktreeDiff {
+                    repo_root: "E:/repo".to_string(),
+                    worktree_path: "E:/wt".to_string(),
+                    files_changed: 1,
+                    insertions: 1,
+                    deletions: 0,
+                    stat: " src/a.rs | 1 +".to_string(),
+                    diff: "+fix_a".to_string(),
+                    truncated: false,
+                    includes_uncommitted: false,
+                    verify: None,
+                }),
+            },
+        ];
+
+        // Step 2 inherits `{{prev_diff}}` as empty when Step 1 has no worktree.
+        let step_after_no_wt = PipelineStepConfig {
+            backend: Some(BackendKind::Claude),
+            prompt: Some("Prev={{prev}}|Diff=[{{prev_diff}}]".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_step_prompt("Task", &step_after_no_wt, 1, &completed[..1]),
+            "Prev=Found bug A|Diff=[]"
+        );
+
+        // Step 3 can reference both step 1 & step 2 by index/name and sees step 2's diff.
+        let step_after_wt = PipelineStepConfig {
+            backend: Some(BackendKind::Claude),
+            prompt: Some(
+                "S1={{step.1}}|S2={{step.2}}|Named={{steps.scan}}->{{steps.patch}}|Diff={{prev_diff}}"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_step_prompt("Task", &step_after_wt, 2, &completed),
+            "S1=Found bug A|S2=Patched bug A|Named=Found bug A->Patched bug A|Diff=+fix_a"
+        );
+    }
 }

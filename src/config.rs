@@ -114,6 +114,9 @@ pub struct McpConfig {
     /// Whether MCP callers may pass custom `verify` shell commands (configured `[defaults] verify`
     /// and named `[pipelines.<name>]` step `verify` remain allowed when `false`).
     pub allow_verify: bool,
+    /// Block MCP callers from attaching obvious secret/credential files (`.env`, `*.pem`, `*.key`,
+    /// `~/.ssh/*`, `~/.aws/credentials`, `credentials.*`, etc.) while allowing templates like `.env.example`.
+    pub block_sensitive_files: bool,
 }
 
 impl Default for McpConfig {
@@ -121,6 +124,7 @@ impl Default for McpConfig {
         Self {
             max_permission: PermissionMode::SafeEdit,
             allow_verify: true,
+            block_sensitive_files: true,
         }
     }
 }

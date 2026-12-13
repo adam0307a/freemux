@@ -110,6 +110,7 @@ isolate_state = true
 [mcp]
 max_permission = "safe-edit" # ceiling enforced on incoming MCP calls: read-only | safe-edit | yolo
 allow_verify = true # false blocks caller-supplied MCP `verify` shell commands (keeps [defaults] verify)
+block_sensitive_files = true # blocks MCP callers from attaching .env, private keys, or credential files
 
 [quota]
 enabled = true # set false (or FREEMUX_NO_QUOTA=1) to disable all quota network/CLI lookups

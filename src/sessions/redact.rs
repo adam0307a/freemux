@@ -722,6 +722,119 @@ fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
     }
 }
 
+/// Returns `true` when `raw` looks like a secret-bearing file path (`.env`, private keys,
+/// SSH/AWS credentials, token/secret config files) that MCP callers should not attach blindly.
+pub fn is_sensitive_file_path(raw: &str) -> bool {
+    let segments: Vec<&str> = raw
+        .trim()
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    let file = last.to_ascii_lowercase();
+    let parents = &segments[..segments.len().saturating_sub(1)];
+
+    if file == ".env" || file.starts_with(".env.") {
+        let is_safe_template = matches!(
+            file.as_str(),
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.schema"
+        ) || [".example", ".sample", ".template"]
+            .iter()
+            .any(|suf| file.ends_with(suf));
+        return !is_safe_template;
+    }
+
+    if [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".ppk",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext))
+    {
+        return true;
+    }
+
+    let ssh_key_name = matches!(
+        file.as_str(),
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+    ) || (!file.ends_with(".pub")
+        && ["id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa."]
+            .iter()
+            .any(|prefix| file.starts_with(prefix)));
+    if ssh_key_name {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".ssh"))
+        && !file.ends_with(".pub")
+        && !matches!(file.as_str(), "config" | "known_hosts" | "authorized_keys")
+    {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".aws"))
+        && matches!(file.as_str(), "credentials" | "config")
+    {
+        return true;
+    }
+
+    if matches!(
+        file.as_str(),
+        ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | "_netrc"
+            | ".git-credentials"
+            | ".htpasswd"
+            | ".credentials.json"
+            | "credentials.json"
+            | "auth.json"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.toml"
+            | "secrets.env"
+            | "kubeconfig"
+            | "master.key"
+            | "credentials.yml.enc"
+    ) {
+        return true;
+    }
+
+    let is_data_ext = [
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".env",
+        ".conf",
+        ".cfg",
+        ".properties",
+        ".txt",
+        ".xml",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext));
+    let has_secret_hint = file.contains("credential")
+        || file.contains("secret")
+        || file.contains("service-account")
+        || file.contains("service_account");
+    let is_example = file.contains("example")
+        || file.contains("sample")
+        || file.contains("template")
+        || file.contains("schema");
+    is_data_ext && has_secret_hint && !is_example
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,6 +1139,51 @@ mod tests {
             "password: user.password",
         ] {
             assert_eq!(redact_secrets(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn detects_sensitive_file_paths_and_allows_safe_templates_and_source() {
+        for sensitive in [
+            ".env",
+            "config/.env.local",
+            r"C:\repo\.env.production",
+            "server.pem",
+            r"certs\priv.key",
+            "keystore.p12",
+            "~/.ssh/id_ed25519",
+            "C:\\Users\\dev\\.ssh\\id_rsa",
+            "~/.ssh/deploy_key",
+            "~/.aws/credentials",
+            "~/.aws/config",
+            ".npmrc",
+            "~/.local/share/opencode/auth.json",
+            "gcp-service-account.json",
+            "prod-secrets.yaml",
+            "app_credentials.toml",
+        ] {
+            assert!(
+                is_sensitive_file_path(sensitive),
+                "expected sensitive path: {sensitive}"
+            );
+        }
+
+        for safe in [
+            "",
+            ".env.example",
+            ".env.sample",
+            "config/.env.template",
+            ".env.prod.template",
+            "~/.ssh/id_ed25519.pub",
+            "~/.ssh/config",
+            "~/.ssh/known_hosts",
+            "secrets.example.json",
+            "credentials.sample.yaml",
+            "src/credentials.rs",
+            "tests/secrets_test.py",
+            "docs/auth.md",
+        ] {
+            assert!(!is_sensitive_file_path(safe), "expected safe path: {safe}");
         }
     }
 }

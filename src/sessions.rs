@@ -21,7 +21,7 @@ mod cli;
 mod redact;
 
 use crate::config::home_dir;
-pub use redact::redact_secrets;
+pub use redact::{is_sensitive_file_path, redact_secrets};
 
 /// Manager IDEs and agent CLIs whose local session logs `freemux` can attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -315,9 +315,14 @@ fn scan_sources_each(
 fn scan_sources(roots: &cli::Roots, kinds: &[IdeKind], per_source: usize) -> Vec<IdeSession> {
     let found = std::sync::Mutex::new(Vec::new());
     scan_sources_each(roots, kinds, per_source, &|batch: Vec<IdeSession>| {
-        found.lock().unwrap().extend(batch)
+        found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(batch);
     });
-    let mut sessions = found.into_inner().unwrap();
+    let mut sessions = found
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sort_newest_first(&mut sessions);
     sessions
 }
@@ -344,19 +349,19 @@ fn scan_source(roots: &cli::Roots, kind: IdeKind, max: usize) -> Vec<IdeSession>
 /// Find a specific IDE session by ID, ID prefix, substring, or `"latest"` (default when omitted).
 pub fn find_session(ide: IdeKind, query: Option<&str>) -> Result<IdeSession> {
     let sessions = discover_sessions(Some(ide), 120);
-    if sessions.is_empty() {
+    let Some(latest) = sessions.first().cloned() else {
         return Err(anyhow!(
             "No local {} sessions found on this machine.",
             ide.label()
         ));
-    }
+    };
 
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let Some(q) = q else {
-        return Ok(sessions.into_iter().next().unwrap());
+        return Ok(latest);
     };
     if q.eq_ignore_ascii_case("latest") || q.eq_ignore_ascii_case("last") {
-        return Ok(sessions.into_iter().next().unwrap());
+        return Ok(latest);
     }
 
     let q_lower = q.to_ascii_lowercase();

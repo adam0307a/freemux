@@ -723,6 +723,24 @@ fn validate_mcp_verify(
     Ok(())
 }
 
+fn validate_mcp_files(
+    cfg: &AppConfig,
+    files: &[String],
+    context: &str,
+) -> std::result::Result<(), String> {
+    if !cfg.mcp.block_sensitive_files {
+        return Ok(());
+    }
+    for file in files {
+        if crate::sessions::is_sensitive_file_path(file) {
+            return Err(format!(
+                "{context}: attaching sensitive file '{file}' is blocked by [mcp] block_sensitive_files = true in freemux.toml."
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct RunChainArgs {
     #[serde(default)]
@@ -748,6 +766,7 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
         return Err("Parameter 'prompt' must not be empty.".to_string());
     }
     validate_mcp_verify(cfg, args.verify.as_deref(), "run_chain")?;
+    validate_mcp_files(cfg, &args.files, "run_chain")?;
     let cwd_path = PathBuf::from(&args.cwd);
     if !cwd_path.is_dir() {
         return Err(format!(
@@ -895,6 +914,7 @@ fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest,
             serde_json::from_value(task).map_err(|e| format!("Invalid task {}: {e}", idx + 1))?;
         let task_ctx = format!("Task {}", idx + 1);
         validate_mcp_verify(cfg, run_args.verify.as_deref(), &task_ctx)?;
+        validate_mcp_files(cfg, &run_args.files, &task_ctx)?;
         let request =
             resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
         validate_mcp_permission(cfg, request.permission, &task_ctx)?;
@@ -953,6 +973,7 @@ fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedR
             let parsed: RunAgentArgs = serde_json::from_value(raw_args)
                 .map_err(|e| format!("Invalid arguments for run_agent: {e}"))?;
             validate_mcp_verify(cfg, parsed.verify.as_deref(), "run_agent")?;
+            validate_mcp_files(cfg, &parsed.files, "run_agent")?;
             let req = resolve_run_request(cfg, parsed)?;
             validate_mcp_permission(cfg, req.permission, "run_agent")?;
             Ok(PreparedRun::Agent(Box::new(req)))
@@ -1570,6 +1591,79 @@ mod tests {
                 &cfg,
                 "run_chain",
                 json!({ "pipeline": "trusted", "prompt": "x", "cwd": cwd })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mcp_block_sensitive_files_protects_all_run_tools_and_allows_opt_out() {
+        let mut cfg = AppConfig::default();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "files": [".env"] }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("block_sensitive_files"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "steps": "opencode", "prompt": "x", "cwd": cwd, "files": [".env"] }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("block_sensitive_files"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_parallel",
+            json!({ "backends": ["opencode"], "prompt": "x", "cwd": cwd, "files": [".env"] }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("block_sensitive_files"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_parallel",
+            json!({
+                "prompt": "x",
+                "cwd": cwd,
+                "tasks": [{ "backend": "opencode", "files": [".env"] }]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("block_sensitive_files"), "{err}");
+
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({
+                    "backend": "opencode",
+                    "prompt": "x",
+                    "cwd": cwd,
+                    "files": [".env.example", "src/credentials.rs"]
+                })
+            )
+            .is_ok()
+        );
+
+        cfg.mcp.block_sensitive_files = false;
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "files": [".env"] })
             )
             .is_ok()
         );
