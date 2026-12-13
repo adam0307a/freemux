@@ -107,7 +107,7 @@ pub fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         .unwrap_or_default();
 
     let id = &Uuid::new_v4().simple().to_string()[..10];
-    let worktree_dir = std::env::temp_dir().join(format!("freemux-wt-{id}"));
+    let worktree_dir = crate::config::private_temp_dir("worktrees")?.join(format!("wt-{id}"));
     let wt_str = worktree_dir.to_string_lossy().into_owned();
 
     // Parallel runs may create several worktrees of the same repo at once; serialize
@@ -120,6 +120,8 @@ pub fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         &["worktree", "add", "--detach", &wt_str, "HEAD"],
     )
     .with_context(|| format!("Failed to create temporary git worktree at {wt_str}"))?;
+    #[cfg(unix)]
+    let _ = crate::config::ensure_private_dir(&worktree_dir);
 
     let dirty_snapshot = match snapshot_dirty_workspace(&repo_root, &worktree_dir) {
         Ok(dirty) => dirty,
@@ -277,28 +279,31 @@ pub fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<WorktreeD
         git_stdout(&handle.worktree_dir, &["diff", "--numstat", base]).unwrap_or_default();
     let (files_changed, insertions, deletions) = parse_numstat(&numstat);
 
-    let (diff, truncated) = if raw_diff.len() > MAX_DIFF_BYTES {
+    let redacted_diff = crate::sessions::redact_secrets(&raw_diff);
+    let redacted_stat = crate::sessions::redact_secrets(stat.trim());
+
+    let (diff, truncated) = if redacted_diff.len() > MAX_DIFF_BYTES {
         let mut end = MAX_DIFF_BYTES;
-        while end > 0 && !raw_diff.is_char_boundary(end) {
+        while end > 0 && !redacted_diff.is_char_boundary(end) {
             end -= 1;
         }
         (
             format!(
                 "{}\n\n... [diff truncated at {} KB — full changes remain in {}]",
-                &raw_diff[..end],
+                &redacted_diff[..end],
                 MAX_DIFF_BYTES / 1024,
                 handle.worktree_dir.display()
             ),
             true,
         )
     } else {
-        (raw_diff, false)
+        (redacted_diff, false)
     };
 
     Ok(Some(WorktreeDiff {
         repo_root: handle.repo_root.to_string_lossy().into_owned(),
         worktree_path: handle.worktree_dir.to_string_lossy().into_owned(),
-        stat: stat.trim().to_string(),
+        stat: redacted_stat,
         files_changed,
         insertions,
         deletions,
@@ -362,10 +367,10 @@ pub async fn run_verify(
                 exit_code: out.exit_code,
                 timed_out: out.timed_out,
                 elapsed_ms: out.elapsed_ms,
-                output_tail: crate::sessions::redact_secrets(&tail_chars(
-                    combined.trim(),
+                output_tail: tail_chars(
+                    &crate::sessions::redact_secrets(combined.trim()),
                     VERIFY_TAIL_CHARS,
-                )),
+                ),
             }
         }
         Err(e) => VerifyResult {
@@ -567,12 +572,26 @@ mod tests {
         assert_eq!(bad.exit_code, Some(3));
         assert!(bad.output_tail.contains("boom"));
 
-        // Verify output is redacted before leaving the worktree runner.
+        // Verify output is redacted BEFORE cutting the tail so boundary secrets are scrubbed.
         let secret_cmd = format!("echo TOKEN={}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWx");
         let redacted = run_verify(dir.path(), &secret_cmd, 30, None).await;
         assert!(redacted.passed);
         assert!(redacted.output_tail.contains("[REDACTED]"));
         assert!(!redacted.output_tail.contains("51AbCdEfGhIjKlMnOpQrStUvWx"));
+
+        let boundary_cmd = format!(
+            "echo {}{}_{}",
+            "sk_live_",
+            "51AbCdEfGhIjKlMnOpQrStUvWx",
+            "z".repeat(VERIFY_TAIL_CHARS - 10)
+        );
+        let boundary = run_verify(dir.path(), &boundary_cmd, 30, None).await;
+        assert!(boundary.passed);
+        assert!(
+            !boundary.output_tail.contains("StUvWx"),
+            "{}",
+            boundary.output_tail
+        );
     }
 
     #[test]
@@ -847,6 +866,42 @@ mod tests {
                 .unwrap()
                 .replace("\r\n", "\n"),
             "c-new\n"
+        );
+    }
+
+    #[test]
+    fn collect_worktree_diff_redacts_secrets_while_apply_preserves_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@freemux.dev"]).unwrap();
+        run_git(repo, &["config", "user.name", "freemux-test"]).unwrap();
+        std::fs::write(repo.join("base.txt"), "ok\n").unwrap();
+        run_git(repo, &["add", "base.txt"]).unwrap();
+        run_git(repo, &["commit", "-m", "init"]).unwrap();
+
+        let handle = create_worktree(repo).unwrap();
+        let secret_val = format!("sk-ant-{}abcd1234", "secret987654");
+        std::fs::write(
+            handle.worktree_dir.join("leak.env"),
+            format!("API_KEY={secret_val}\n"),
+        )
+        .unwrap();
+
+        let diff = collect_worktree_diff(&handle)
+            .unwrap()
+            .expect("expected worktree diff");
+        assert!(diff.diff.contains("[REDACTED]"), "{}", diff.diff);
+        assert!(!diff.diff.contains(&secret_val), "{}", diff.diff);
+
+        // `apply_worktree_changes` reads directly from git in the worktree so the real local edit applies intact.
+        let _ = apply_worktree_changes(&handle.repo_root, &handle.worktree_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("leak.env"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            format!("API_KEY={secret_val}\n")
         );
     }
 }

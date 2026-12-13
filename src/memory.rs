@@ -159,6 +159,11 @@ impl FreemuxThread {
         if self.persisted_base_session {
             return Ok(());
         }
+        anyhow::ensure!(
+            is_valid_thread_id(&self.id),
+            "Refusing to write thread with invalid id '{}'",
+            self.id
+        );
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
         let path = dir.join(format!("{}.jsonl", self.id));
@@ -1033,6 +1038,14 @@ mod tests {
             result: "ok".to_string(),
         };
         assert!(bad_thread.append_turn_to_dir(dir.path(), &turn).is_err());
+        bad_thread.attach_base_session(ImportedSessionSnapshot {
+            ide_label: "codex".to_string(),
+            short_id: "sess-1".to_string(),
+            title: "demo".to_string(),
+            mode_label: "recent".to_string(),
+            markdown: "ctx".to_string(),
+        });
+        assert!(bad_thread.persist_base_session_to_dir(dir.path()).is_err());
         bad_thread.turns.push(turn);
         assert!(export_memory_context(&bad_thread, dir.path(), None, MemoryMode::Thread).is_err());
     }

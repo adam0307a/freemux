@@ -399,8 +399,46 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+static FALLBACK_TEMP_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn fallback_private_temp_root() -> Result<PathBuf> {
+    if let Some(existing) = FALLBACK_TEMP_ROOT.get() {
+        ensure_private_dir(existing)?;
+        return Ok(existing.clone());
+    }
+    let tmp = std::env::temp_dir();
+    for _ in 0..8 {
+        let candidate = tmp.join(format!("freemux-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let _ = FALLBACK_TEMP_ROOT.set(candidate.clone());
+                let resolved = FALLBACK_TEMP_ROOT.get().cloned().unwrap_or(candidate);
+                ensure_private_dir(&resolved)?;
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to create private fallback temp directory: {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    anyhow::bail!("Failed to create a unique private fallback temp directory after 8 attempts")
+}
+
 /// Return a private per-user temporary subdirectory (`0o700` on Unix):
-/// `$XDG_RUNTIME_DIR/freemux/<subdir>` (Unix) -> `~/.freemux/tmp/<subdir>` -> `<temp_dir>/freemux/<subdir>`.
+/// `$XDG_RUNTIME_DIR/freemux/<subdir>` (Unix) -> `~/.freemux/tmp/<subdir>` -> unique `<temp_dir>/freemux-<uuid>/<subdir>`.
 pub(crate) fn private_temp_dir(subdir: &str) -> Result<PathBuf> {
     let mut base_chain: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
@@ -421,8 +459,7 @@ pub(crate) fn private_temp_dir(subdir: &str) -> Result<PathBuf> {
         base_chain.push(tmp.clone());
         base_chain.push(tmp.join(subdir));
     } else {
-        let root = std::env::temp_dir().join("freemux");
-        base_chain.push(root.clone());
+        let root = fallback_private_temp_root()?;
         base_chain.push(root.join(subdir));
     }
 
