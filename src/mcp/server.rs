@@ -194,16 +194,10 @@ pub fn resolve_run_request(
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     crate::quota::set_enabled(cfg.quota.enabled);
     let cfg = Arc::new(cfg);
+    // Keep MCP startup free of unsolicited credential reads or network traffic;
+    // quota refreshes run lazily when `list_backends` is called (if enabled).
     if crate::quota::is_enabled() {
         crate::quota::enable_background_refresh();
-        tokio::spawn(async {
-            let ready: Vec<BackendKind> = detect_all_backends()
-                .into_iter()
-                .filter(|b| b.available)
-                .map(|b| b.backend)
-                .collect();
-            crate::quota::refresh_many(&ready).await;
-        });
     }
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
@@ -698,6 +692,7 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
 
 fn validate_mcp_permission(
     cfg: &AppConfig,
+    backend: BackendKind,
     permission: PermissionMode,
     context: &str,
 ) -> std::result::Result<(), String> {
@@ -705,6 +700,14 @@ fn validate_mcp_permission(
         return Err(format!(
             "{context}: permission '{permission}' exceeds [mcp] max_permission '{}' in freemux.toml.",
             cfg.mcp.max_permission
+        ));
+    }
+    if permission == PermissionMode::SafeEdit
+        && cfg.mcp.max_permission < PermissionMode::Yolo
+        && backend.capabilities().safe_edit_allows_shell
+    {
+        return Err(format!(
+            "{context}: backend '{backend}' grants shell access in 'safe-edit' mode, which requires [mcp] max_permission = \"yolo\" in freemux.toml (use 'read-only' or a non-shell safe-edit backend)."
         ));
     }
     Ok(())
@@ -900,18 +903,23 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
 
     for (idx, step) in resolved_steps.iter().enumerate() {
         let role = step.agent.as_deref().and_then(|name| cfg.agents.get(name));
+        let Some(effective_backend) = step.backend.or_else(|| role.map(|r| r.backend)) else {
+            return Err(format!(
+                "Step {}: missing backend or known agent role.",
+                idx + 1
+            ));
+        };
         let effective_perm = step
             .permission
             .or_else(|| role.and_then(|r| r.permission))
             .unwrap_or(cfg.defaults.permission);
-        validate_mcp_permission(cfg, effective_perm, &format!("Step {}", idx + 1))?;
+        let step_ctx = format!("Step {}", idx + 1);
+        validate_mcp_permission(cfg, effective_backend, effective_perm, &step_ctx)?;
+        for fb in fallback_for(cfg, role, &step.fallback) {
+            validate_mcp_permission(cfg, fb, effective_perm, &format!("{step_ctx} fallback"))?;
+        }
         let effective_worktree = step.worktree || args.worktree;
-        validate_mcp_worktree(
-            cfg,
-            effective_perm,
-            effective_worktree,
-            &format!("Step {}", idx + 1),
-        )?;
+        validate_mcp_worktree(cfg, effective_perm, effective_worktree, &step_ctx)?;
     }
 
     Ok(PipelineRequest {
@@ -989,7 +997,10 @@ fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest,
             resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
         validate_mcp_cwd(cfg, &request.cwd, &task_ctx)?;
         validate_mcp_files(cfg, &request.cwd, &request.files, &task_ctx)?;
-        validate_mcp_permission(cfg, request.permission, &task_ctx)?;
+        validate_mcp_permission(cfg, request.backend, request.permission, &task_ctx)?;
+        for &fb in &request.fallback {
+            validate_mcp_permission(cfg, fb, request.permission, &format!("{task_ctx} fallback"))?;
+        }
         validate_mcp_worktree(cfg, request.permission, request.worktree, &task_ctx)?;
         let label = explicit_label.unwrap_or_else(|| match &request.agent_name {
             Some(agent) => format!("{}:{agent}", idx + 1),
@@ -1049,7 +1060,10 @@ fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedR
             let req = resolve_run_request(cfg, parsed)?;
             validate_mcp_cwd(cfg, &req.cwd, "run_agent")?;
             validate_mcp_files(cfg, &req.cwd, &req.files, "run_agent")?;
-            validate_mcp_permission(cfg, req.permission, "run_agent")?;
+            validate_mcp_permission(cfg, req.backend, req.permission, "run_agent")?;
+            for &fb in &req.fallback {
+                validate_mcp_permission(cfg, fb, req.permission, "run_agent fallback")?;
+            }
             validate_mcp_worktree(cfg, req.permission, req.worktree, "run_agent")?;
             Ok(PreparedRun::Agent(Box::new(req)))
         }
@@ -1891,5 +1905,64 @@ mod tests {
             .unwrap();
             assert!(err.contains("block_sensitive_files"), "{err}");
         }
+    }
+
+    #[test]
+    fn mcp_safe_edit_blocks_shell_capable_backends_until_yolo() {
+        let mut cfg = AppConfig::default();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Read-only remains allowed on shell-capable backends.
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "cline", "prompt": "x", "cwd": cwd, "permission": "read-only" })
+            )
+            .is_ok()
+        );
+
+        // SafeEdit rejects shell-capable backends (`cline`, `deepseek`) and fallbacks to them.
+        for bad in [
+            json!({ "backend": "cline", "prompt": "x", "cwd": cwd, "permission": "safe-edit" }),
+            json!({ "backend": "deepseek", "prompt": "x", "cwd": cwd, "permission": "safe-edit" }),
+            json!({ "backend": "opencode", "fallback": ["cline"], "prompt": "x", "cwd": cwd, "permission": "safe-edit" }),
+        ] {
+            let err = prepare_run(&cfg, "run_agent", bad).err().unwrap();
+            assert!(err.contains("grants shell access"), "{err}");
+        }
+
+        // Same enforcement holds in run_chain and run_parallel.
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "steps": "deepseek:safe-edit->opencode", "prompt": "x", "cwd": cwd }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("grants shell access"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_parallel",
+            json!({ "backends": ["cline"], "prompt": "x", "cwd": cwd, "permission": "safe-edit" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("grants shell access"), "{err}");
+
+        // Raising max_permission to `yolo` opts into shell-capable safe-edit.
+        cfg.mcp.max_permission = PermissionMode::Yolo;
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "cline", "prompt": "x", "cwd": cwd, "permission": "safe-edit" })
+            )
+            .is_ok()
+        );
     }
 }

@@ -322,6 +322,48 @@ pub fn is_enabled() -> bool {
     !QUOTA_DISABLED.load(Ordering::Relaxed) && !env_disables_quota()
 }
 
+/// True when `FREEMUX_NO_QUOTA` forces quota lookups off for the whole process.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn env_forces_disabled() -> bool {
+    env_disables_quota()
+}
+
+fn quota_pref_path() -> Option<std::path::PathBuf> {
+    crate::config::home_dir().map(|h| h.join(".freemux").join("quota"))
+}
+
+/// Load the TUI user's persisted `Q` quota toggle (`Some(true)` / `Some(false)` / `None`).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn load_quota_pref() -> Option<bool> {
+    quota_pref_path().and_then(|p| load_quota_pref_from(&p))
+}
+
+/// Persist the TUI `Q` quota toggle next to `~/.freemux/theme`; errors are ignored.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn save_quota_pref(enabled: bool) {
+    if let Some(path) = quota_pref_path() {
+        let _ = save_quota_pref_to(&path, enabled);
+    }
+}
+
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn load_quota_pref_from(path: &Path) -> Option<bool> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Some(true),
+        "off" | "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn save_quota_pref_to(path: &Path, enabled: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, if enabled { "on\n" } else { "off\n" })
+}
+
 /// Long-lived processes (TUI, MCP server) call this so `after_run` refreshes quota in the
 /// background; one-shot CLI runs skip the pointless fetch.
 pub fn enable_background_refresh() {
@@ -591,5 +633,21 @@ mod tests {
         for v in ["", "0", "false", "no", "off"] {
             assert!(!is_truthy_env(v), "{v}");
         }
+    }
+
+    #[test]
+    fn quota_pref_roundtrips_and_handles_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quota");
+        assert_eq!(load_quota_pref_from(&path), None);
+
+        save_quota_pref_to(&path, false).unwrap();
+        assert_eq!(load_quota_pref_from(&path), Some(false));
+
+        save_quota_pref_to(&path, true).unwrap();
+        assert_eq!(load_quota_pref_from(&path), Some(true));
+
+        std::fs::write(&path, "unexpected\n").unwrap();
+        assert_eq!(load_quota_pref_from(&path), None);
     }
 }

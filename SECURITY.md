@@ -23,12 +23,33 @@ Include reproduction steps, the affected version/commit, and impact if known.
 ## Execution & Installation Guardrails
 
 - **Least-privilege defaults:** Runs default to `read-only`. `safe-edit` and `yolo` must be requested explicitly.
-- **Isolated `git worktree` sandboxes:** `--worktree` / `worktree: true` / TUI `Worktree: on` executes edits inside a temporary detached worktree so your main working copy is untouched until you review and apply the diff (`F6`).
-- **MCP caller limits (`freemux serve`):** Host agents calling `run_agent`, `run_chain`, or `run_parallel` over MCP are capped by `[mcp]` in `freemux.toml`:
-  - `max_permission = "safe-edit"` by default (rejects `yolo` from MCP callers unless raised explicitly; set `"read-only"` to lock MCP down further). Local CLI and TUI runs remain unrestricted.
-  - `allow_verify = true` by default; set `allow_verify = false` to reject caller-supplied `verify` shell commands over MCP while keeping trusted `[defaults] verify` and named `[pipelines.<name>]` `verify` commands working.
-  - `block_sensitive_files = true` by default; blocks MCP callers from attaching obvious secret/credential files (`.env`, `*.pem`, `*.key`, `~/.ssh/*`, `~/.aws/credentials`, `credentials.*`, etc.) while still allowing safe templates such as `.env.example` and source files. Set `false` to opt out.
+- **Isolated `git worktree` execution (workspace isolation — not an OS/process sandbox):** `--worktree` / `worktree: true` / TUI `Worktree: on` runs edits inside a temporary detached worktree so your main checkout stays untouched until you review and apply the diff (`F6`). Because `git worktree` only isolates the git working copy rather than OS filesystem/network namespaces, do not treat `--worktree` alone as an untrusted code sandbox.
+- **Trusted global vs. untrusted project configs:** Implicit `./freemux.toml` / `./agents.toml` files in a cloned repository cannot override `[mcp]`, `[quota]`, `[defaults].verify`, or escalate role/pipeline permissions past `read-only`, and `prompt_file` paths are canonicalized and confined to their config directory. Only your global user config or explicit `--config` / `FREEMUX_CONFIG` overrides can relax policy.
+- **MCP caller limits (`freemux serve`):** Host agents calling `run_agent`, `run_chain`, or `run_parallel` over MCP are capped by `[mcp]` in your trusted config:
+  - `max_permission = "safe-edit"` by default (rejects `yolo`, and also rejects `safe-edit` on shell-capable backends like `cline` / `deepseek` unless raised to `"yolo"`). Local CLI and TUI runs remain unrestricted.
+  - `allow_verify = false` by default (rejects caller-supplied `verify` shell commands unless set to `true`; configured `[defaults] verify` and trusted named pipeline `verify` commands remain active and their output is scrubbed with `redact_secrets`).
+  - `block_sensitive_files = true` by default; best-effort attachment guardrail that canonicalizes paths (resolving symlinks and relative `..` / `.` segments and stripping Windows ADS suffixes) and blocks `.env`, `*.pem`, `*.key`, `~/.ssh/*`, `~/.aws/*`, `~/.kube/config`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.gnupg/*`, `.claude.json`, `.git/config`, `providers.json`, `terraform.tfstate`, etc. (allows templates such as `.env.example` and source files). It does **not** confine an unrestricted backend's shell/filesystem tools.
+  - `allowed_roots = [...]` (optional): restricts MCP `cwd` and canonicalized attached `files` to approved workspace directories.
+  - `require_worktree = true` (optional): requires `worktree: true` for any non-read-only MCP call (`safe-edit` / `yolo`).
 - **Fail-closed installer verification:** `scripts/install.ps1` and `scripts/install.sh` download `SHA256SUMS.txt` from the release and abort immediately if checksums cannot be downloaded, matched, or verified.
+
+---
+
+## Backend Permission Modes (`read-only` / `safe-edit` / `yolo`)
+
+Enforcement depends on the underlying CLI backend's own permission engine (only `codex` provides a built-in OS sandbox in `read-only` / `safe-edit`):
+
+| Backend | `read-only` | `safe-edit` | `yolo` | Shell under `safe-edit`? |
+| ------- | ----------- | ----------- | ------ | ------------------------ |
+| `opencode` / `kilo` | `OPENCODE_PERMISSION`: edit & bash denied | `edit: allow`, `bash: deny`, `external_directory: deny` | `*: allow` | No |
+| `claude` | `--permission-mode plan` | `--permission-mode acceptEdits` | `--dangerously-skip-permissions` | No |
+| `codex` | `--sandbox read-only` | `--full-auto` (workspace OS sandbox) | `--dangerously-bypass-approvals-and-sandbox` | Sandboxed workspace |
+| `cline` | `--plan` | `--yolo` (limited toolset, allows bash) | `--act --auto-approve true` | **Yes** (MCP requires `max_permission = "yolo"`) |
+| `deepseek` | `--permission-mode read-only` | `--permission-mode workspace-write --approval-policy never` | `--permission-mode danger-full-access --approval-policy never` | **Yes** (MCP requires `max_permission = "yolo"`) |
+| `copilot` | `--deny-tool write` | `--allow-tool write` | `--allow-all` | Read-only shell tools per Copilot CLI |
+| `devin` | `--permission-mode normal` | `--permission-mode accept-edits` | `--permission-mode dangerous` | No |
+| `kiro` | `--trust-tools=fs_read,grep,glob` | `--trust-tools=fs_read,grep,glob,fs_write` | `--trust-all-tools` | No |
+| `agy` | `--mode plan` | `--mode accept-edits` | `--dangerously-skip-permissions` | No |
 
 ---
 
@@ -72,7 +93,8 @@ When quota lookups are enabled (`F1 Backends`, `freemux doctor`, `freemux serve`
 
 ### Disabling Quota Lookups
 
-To prevent all external quota requests and CLI usage probes:
+To prevent all external quota requests and CLI usage probes (`freemux serve` starts lazy and only checks quota when `list_backends` is called):
+- **In the TUI (`F1 Backends`):** Press **`Q`** to toggle quota lookups on/off persistently (saved to `~/.freemux/quota`).
 - **Config (`freemux.toml`):**
   ```toml
   [quota]

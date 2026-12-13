@@ -63,6 +63,8 @@ pub struct BackendCapabilities {
     pub cli_agent: bool,
     pub file_attach: FileAttachMode,
     pub permission_modes: bool,
+    /// True when the backend's `safe-edit` mapping still grants shell/command execution.
+    pub safe_edit_allows_shell: bool,
     pub worktree: bool,
     pub questions: bool,
     pub thinking_output: bool,
@@ -101,6 +103,9 @@ impl BackendCapabilities {
         }
         if self.raw_session_attach {
             tags.push("raw-attach");
+        }
+        if self.safe_edit_allows_shell {
+            tags.push("safe-edit+shell");
         }
         tags
     }
@@ -168,6 +173,7 @@ impl BackendKind {
                 cli_agent: true,
                 file_attach: FileAttachMode::Native,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: true,
                 thinking_output: true,
@@ -183,6 +189,7 @@ impl BackendKind {
                 cli_agent: false,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: true,
@@ -198,6 +205,7 @@ impl BackendKind {
                 cli_agent: false,
                 file_attach: FileAttachMode::ImagesNative,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: true,
@@ -213,6 +221,7 @@ impl BackendKind {
                 cli_agent: false,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: true,
                 worktree: true,
                 questions: false,
                 thinking_output: true,
@@ -228,6 +237,7 @@ impl BackendKind {
                 cli_agent: false,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: true,
                 worktree: true,
                 questions: false,
                 thinking_output: true,
@@ -243,6 +253,7 @@ impl BackendKind {
                 cli_agent: true,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: false,
@@ -258,6 +269,7 @@ impl BackendKind {
                 cli_agent: false,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: false,
@@ -273,6 +285,7 @@ impl BackendKind {
                 cli_agent: true,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: false,
@@ -288,6 +301,7 @@ impl BackendKind {
                 cli_agent: true,
                 file_attach: FileAttachMode::PromptInline,
                 permission_modes: true,
+                safe_edit_allows_shell: false,
                 worktree: true,
                 questions: false,
                 thinking_output: false,
@@ -1328,5 +1342,10 @@ mod tests {
         assert_eq!(val["file_attach"], "images_native");
         assert_eq!(val["session_resume"], false);
         assert_eq!(val["raw_session_attach"], true);
+        assert!(BackendKind::Cline.capabilities().safe_edit_allows_shell);
+        assert!(BackendKind::Deepseek.capabilities().safe_edit_allows_shell);
+        assert!(!BackendKind::Opencode.capabilities().safe_edit_allows_shell);
+        assert!(!BackendKind::Codex.capabilities().safe_edit_allows_shell);
+        assert!(!BackendKind::Claude.capabilities().safe_edit_allows_shell);
     }
 }

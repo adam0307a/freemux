@@ -4,7 +4,7 @@
 
 | Tab | What it shows |
 | --- | --- |
-| **`F1` Backends** | All ten CLIs with `ready`/`missing` status, a live **Quota** column (5h/7d usage bars, credit balance, `exhausted`/`low` levels and reset times), how each npm/Desktop shim was resolved, skill status, and the exact command. `r` re-detects and refreshes quota, `s` opens the interactive Skill Manager (`SKILL.md` installer), `Enter` sends the backend straight to the Run form. |
+| **`F1` Backends** | All ten CLIs with `ready`/`missing` status, a live **Quota** column (5h/7d usage bars, credit balance, `exhausted`/`low` levels and reset times), how each npm/Desktop shim was resolved, skill status, and the exact command. `r` re-detects and refreshes quota, `Q` toggles quota lookups on/off (`~/.freemux/quota`), `s` opens the interactive Skill Manager (`SKILL.md` installer), `Enter` sends the backend straight to the Run form. |
 | **`F2` Roles** | Optional reusable roles from `freemux.toml` plus a scrollable detail pane. `Enter` loads into Run, `n` creates a role, `t` adds from built-in templates, `i` imports `.md` agent files/folders, `e` edits, `d` deletes. |
 | **`F3` Run** | Form (`Role`, `Backend`, `Chain`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, `Memory`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
 | **`F4` History** | Every run in the session with status, elapsed time, and `session_id`. `s` continues the conversation in Run, `w` exports the result to Markdown. |
@@ -124,8 +124,10 @@ isolate_state = true
 
 [mcp]
 max_permission = "safe-edit" # ceiling enforced on incoming MCP calls: read-only | safe-edit | yolo
-allow_verify = true # false blocks caller-supplied MCP `verify` shell commands (keeps [defaults] verify)
-block_sensitive_files = true # blocks MCP callers from attaching .env, private keys, or credential files
+allow_verify = false # true lets MCP callers supply custom `verify` shell commands (default false)
+block_sensitive_files = true # canonicalized guardrail against .env, private keys, and credential files
+# allowed_roots = ["/path/to/projects"] # optional cwd + file root allowlist
+# require_worktree = false # true requires worktree: true for safe-edit / yolo MCP calls
 
 [quota]
 enabled = true # set false (or FREEMUX_NO_QUOTA=1) to disable all quota network/CLI lookups

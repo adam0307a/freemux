@@ -343,7 +343,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         match app.tab {
             Tab::Backends => &[
                 ("↑↓", "select"),
-                ("r", "re-detect + quota"),
+                ("r", "re-detect"),
+                ("Q", "quota on/off"),
                 ("s", "skills"),
                 ("Enter", "use backend"),
                 ("Ctrl+G", "IDE session"),

@@ -8,8 +8,10 @@ isolate_state = true
 
 # [mcp] # optional guardrails enforced only on incoming MCP calls (`freemux serve`)
 # max_permission = "safe-edit" # read-only | safe-edit (default) | yolo
-# allow_verify = true # false blocks caller-supplied `verify` shell commands (keeps [defaults] verify)
-# block_sensitive_files = true # blocks MCP callers from attaching .env, *.pem, *.key, credentials.* (allows .env.example)
+# allow_verify = false # true lets MCP callers supply custom `verify` shell commands (default false)
+# block_sensitive_files = true # blocks MCP callers from attaching .env, *.pem, *.key, ~/.ssh/*, credentials.* (allows .env.example)
+# allowed_roots = ["/path/to/projects"] # optional cwd + file canonical root allowlist
+# require_worktree = false # true requires worktree: true for safe-edit / yolo MCP calls
 
 # [quota] # optional quota/usage lookup control
 # enabled = true # set false (or FREEMUX_NO_QUOTA=1) to disable all quota network/CLI probes

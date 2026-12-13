@@ -55,9 +55,9 @@ freemux chain --steps "deepseek->opencode:safe-edit" --worktree "Fix stale cache
 
 ### Security, Redaction & Quota Transparency
 
-- **Default `read-only` + MCP guardrails:** Runs default to `read-only`. Incoming MCP tool calls (`freemux serve`) are capped at `[mcp] max_permission = "safe-edit"` by default (`yolo` is blocked unless raised in `freemux.toml`), and custom caller `verify` commands can be disabled via `[mcp] allow_verify = false`.
+- **Default `read-only` + MCP guardrails:** Runs default to `read-only`, and implicit `./freemux.toml` files in cloned repos cannot elevate `[mcp]`, `[quota]`, or `verify` rules. Incoming MCP tool calls (`freemux serve`) default to `max_permission = "safe-edit"`, `allow_verify = false`, and `block_sensitive_files = true` (with optional `allowed_roots` and `require_worktree`).
 - **Automatic secret redaction (`src/sessions/redact.rs`):** Known API key prefixes, 3-segment JWTs (`eyJ...`), `Bearer` tokens, labeled `.env` / `key=value` / JSON secrets (including `AWS_SECRET_ACCESS_KEY`), PEM private key blocks, and URL passwords become `[REDACTED]` before context leaves disk. It is a safety net, not a guarantee — see [SECURITY.md](SECURITY.md) for limits.
-- **Quota opt-out:** Live quota checks can be disabled anytime via `[quota] enabled = false` in `freemux.toml`, `FREEMUX_NO_QUOTA=1`, or `freemux doctor --no-quota`. See [SECURITY.md](SECURITY.md) for the full table of credential paths and endpoints used per backend.
+- **Quota opt-out:** Live quota checks start lazy in `freemux serve`, can be toggled anytime in the TUI (`F1 Backends` → **`Q`**), or disabled globally via `[quota] enabled = false`, `FREEMUX_NO_QUOTA=1`, or `freemux doctor --no-quota`. See [SECURITY.md](SECURITY.md) for the full table of credential paths and endpoints used per backend.
 
 ---
 

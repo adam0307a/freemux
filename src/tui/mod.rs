@@ -93,7 +93,8 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
     });
 
     let (run_tx, mut run_rx) = mpsc::unbounded_channel::<RunEvent>();
-    crate::quota::set_enabled(cfg.quota.enabled);
+    let effective_quota = cfg.quota.enabled && crate::quota::load_quota_pref().unwrap_or(true);
+    crate::quota::set_enabled(effective_quota);
     if crate::quota::is_enabled() {
         crate::quota::enable_background_refresh();
     }

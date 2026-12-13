@@ -292,7 +292,7 @@ fn permission_json(mode: PermissionMode, allow_question: bool) -> String {
             r#"{{"edit":"deny","bash":"deny","task":"deny","external_directory":"deny","question":"{question}"}}"#
         ),
         PermissionMode::SafeEdit => format!(
-            r#"{{"edit":"allow","bash":"allow","task":"deny","external_directory":"deny","question":"{question}"}}"#
+            r#"{{"edit":"allow","bash":"deny","task":"deny","external_directory":"deny","question":"{question}"}}"#
         ),
         PermissionMode::Yolo => format!(r#"{{"*":"allow","question":"{question}"}}"#),
     }
@@ -448,6 +448,10 @@ mod tests {
             r#"{"*":"allow","question":"deny"}"#
         );
         assert!(permission_json(PermissionMode::ReadOnly, true).contains(r#""question":"allow""#));
+        let safe = permission_json(PermissionMode::SafeEdit, false);
+        assert!(safe.contains(r#""edit":"allow""#));
+        assert!(safe.contains(r#""bash":"deny""#));
+        assert!(safe.contains(r#""external_directory":"deny""#));
     }
 
     /// Live check against a real `opencode` (free model): the agent asks, the sink answers.

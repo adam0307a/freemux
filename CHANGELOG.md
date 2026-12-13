@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Trusted global vs. untrusted project config isolation in `src/config.rs`: implicit `./freemux.toml` files can no longer override `[mcp]`, `[quota]`, `[defaults].verify`, or escalate permissions past `read-only`, and `prompt_file` paths are canonicalized inside their config directory.
+- `[mcp] allowed_roots`, `[mcp] require_worktree`, default `[mcp] allow_verify = false`, canonicalized symlink/path/ADS checking in `validate_mcp_files` & `is_sensitive_file_path`, and `redact_secrets` scrubbing on worktree `verify` `output_tail`.
+- `BackendCapabilities::safe_edit_allows_shell` (`cline`, `deepseek`) enforcement in MCP `safe-edit`, `F1 Backends` `Q` quota toggle persisted to `~/.freemux/quota`, lazy MCP startup quota behavior, and updated `SECURITY.md` backend permission & isolation matrix.
 - One-command host IDE setup (`freemux setup <antigravity|claude-desktop|claude-code|cursor>`) in `src/setup.rs`: safely merges or removes the `freemux serve` MCP server entry with one-time backups, installs/updates the embedded `SKILL.md` where applicable, supports `--dry-run` / `--config` / `--mcp-path` / `--no-skill` / `--remove` / `--json`, and checks `git` worktree and backend readiness.
 - `[mcp] block_sensitive_files` guardrail (`true` by default) and `is_sensitive_file_path` helper blocking `.env`, private keys, SSH/AWS credentials, and secret config files over MCP while allowing `.env.example` templates and source files.
 - `deny.toml` and a `cargo-deny` supply-chain audit job in `.github/workflows/ci.yml` checking advisories, SPDX licenses, wildcard bans, and crate sources.
@@ -19,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/remote.md`, and `docs/reference.md`.
 
 ### Changed
+- Aligned `opencode` / `kilo` `SafeEdit` permission mode (`OPENCODE_PERMISSION`) to `"bash":"deny"` so safe-edit no longer permits unrestricted shell execution.
 - Split `src/tui/app.rs` and `src/tui/ui.rs` into focused submodules under `src/tui/app/` and `src/tui/ui/`.
 - Made TUI tests hermetic under `cfg!(test)` so `cargo test` does not depend on host-installed CLIs.
 - Streamlined `README.md` with a 10-backend capability matrix and linked reference/remote guides under `docs/`.

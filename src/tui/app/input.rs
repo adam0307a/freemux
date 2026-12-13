@@ -416,8 +416,43 @@ impl App {
             KeyCode::Char('r') => {
                 crate::quota::STORE.clear_marks();
                 self.refresh_backends();
-                self.start_quota_refresh();
-                self.set_status("Backends re-detected; refreshing quota…", MsgKind::Info);
+                if crate::quota::is_enabled() {
+                    self.start_quota_refresh();
+                    self.set_status("Backends re-detected; refreshing quota…", MsgKind::Info);
+                } else {
+                    self.set_status(
+                        "Backends re-detected (quota off — press Q to enable).",
+                        MsgKind::Info,
+                    );
+                }
+            }
+            KeyCode::Char('Q') => {
+                if crate::quota::env_forces_disabled() {
+                    self.set_status(
+                        "Quota lookups are disabled by FREEMUX_NO_QUOTA.",
+                        MsgKind::Warn,
+                    );
+                } else {
+                    let next = !crate::quota::is_enabled();
+                    crate::quota::set_enabled(next);
+                    crate::quota::save_quota_pref(next);
+                    if next {
+                        crate::quota::enable_background_refresh();
+                        self.start_quota_refresh();
+                        self.set_status(
+                            "Quota lookups enabled (saved to ~/.freemux/quota).",
+                            MsgKind::Info,
+                        );
+                    } else {
+                        for b in &mut self.backends {
+                            b.quota = None;
+                        }
+                        self.set_status(
+                            "Quota lookups disabled (saved to ~/.freemux/quota). Press Q to re-enable.",
+                            MsgKind::Info,
+                        );
+                    }
+                }
             }
             KeyCode::Char('s') => self.open_skill_modal(),
             KeyCode::Enter => self.use_selected_backend(),

@@ -62,6 +62,7 @@ pub(super) fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
                 crate::quota::display::cell(q, now),
                 quota_color(crate::quota::effective_level(q, now)),
             ),
+            None if !crate::quota::is_enabled() && b.available => ("off (Q)".to_string(), th().dim),
             None if b.available => ("…".to_string(), th().dim),
             None => ("-".to_string(), th().dim),
         };
