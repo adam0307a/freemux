@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- One-command host IDE setup (`freemux setup <antigravity|claude-desktop|claude-code|cursor>`) in `src/setup.rs`: safely merges or removes the `freemux serve` MCP server entry with one-time backups, installs/updates the embedded `SKILL.md` where applicable, supports `--dry-run` / `--config` / `--mcp-path` / `--no-skill` / `--remove` / `--json`, and checks `git` worktree and backend readiness.
 - `[mcp] block_sensitive_files` guardrail (`true` by default) and `is_sensitive_file_path` helper blocking `.env`, private keys, SSH/AWS credentials, and secret config files over MCP while allowing `.env.example` templates and source files.
 - `deny.toml` and a `cargo-deny` supply-chain audit job in `.github/workflows/ci.yml` checking advisories, SPDX licenses, wildcard bans, and crate sources.
 - End-to-end black-box integration tests in `tests/integration.rs` covering CLI subcommands (`doctor`, `list`, `chain --list`, `run` with `--worktree` + `--verify` + `--fallback`, `chain`, `parallel`), dirty worktree diff isolation, and the MCP stdio JSON-RPC server (`[mcp]` guardrails and background `job_result`).

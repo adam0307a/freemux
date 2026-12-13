@@ -676,3 +676,88 @@ fn cli_chain_and_parallel_execute_mock_backends_end_to_end() {
     assert_eq!(results[1]["run"]["backend"], "opencode");
     assert_eq!(results[1]["run"]["result"], "opencode-step-output");
 }
+
+#[test]
+fn cli_setup_dry_run_configure_and_remove_preserves_existing_servers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mcp_path = tmp.path().join("mcp.json");
+    let original = r#"{"theme":"dark","mcpServers":{"other":{"command":"echo","args":["hi"]}}}"#;
+    std::fs::write(&mcp_path, original).expect("write seed mcp.json");
+
+    let dry_out = Command::new(freemux_bin())
+        .args(["setup", "cursor", "--mcp-path"])
+        .arg(&mcp_path)
+        .args(["--no-skill", "--dry-run", "--json"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux setup --dry-run");
+    assert!(
+        dry_out.status.success(),
+        "setup --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("parse dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["mcp"]["action"], "would_configure");
+    assert_eq!(dry_json["skill"]["action"], "skipped");
+    let disk_after_dry = std::fs::read_to_string(&mcp_path).expect("read mcp.json");
+    assert!(!disk_after_dry.contains("freemux"));
+
+    let cfg_out = Command::new(freemux_bin())
+        .args(["setup", "cursor", "--mcp-path"])
+        .arg(&mcp_path)
+        .args(["--no-skill", "--json"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux setup");
+    assert!(
+        cfg_out.status.success(),
+        "setup configure failed: {}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_json: Value = serde_json::from_slice(&cfg_out.stdout).expect("parse setup JSON");
+    assert_eq!(cfg_json["mcp"]["action"], "configured");
+    let backup = cfg_json["mcp"]["backup_path"]
+        .as_str()
+        .expect("backup_path");
+    assert!(Path::new(backup).is_file(), "expected backup file {backup}");
+
+    let updated: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap())
+        .expect("parse updated mcp.json");
+    assert_eq!(updated["theme"], "dark");
+    assert_eq!(updated["mcpServers"]["other"]["command"], "echo");
+    assert_eq!(updated["mcpServers"]["freemux"]["args"], json!(["serve"]));
+
+    let idem_out = Command::new(freemux_bin())
+        .args(["setup", "cursor", "--mcp-path"])
+        .arg(&mcp_path)
+        .args(["--no-skill", "--json"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux setup again");
+    assert!(idem_out.status.success());
+    let idem_json: Value =
+        serde_json::from_slice(&idem_out.stdout).expect("parse second setup JSON");
+    assert_eq!(idem_json["mcp"]["action"], "unchanged");
+
+    let rm_out = Command::new(freemux_bin())
+        .args(["setup", "cursor", "--mcp-path"])
+        .arg(&mcp_path)
+        .args(["--no-skill", "--remove", "--json"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux setup --remove");
+    assert!(
+        rm_out.status.success(),
+        "setup --remove failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let rm_json: Value = serde_json::from_slice(&rm_out.stdout).expect("parse remove JSON");
+    assert_eq!(rm_json["mcp"]["action"], "removed");
+
+    let after_rm: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap())
+        .expect("parse mcp.json after remove");
+    assert_eq!(after_rm["theme"], "dark");
+    assert_eq!(after_rm["mcpServers"]["other"]["command"], "echo");
+    assert!(after_rm["mcpServers"].get("freemux").is_none());
+}

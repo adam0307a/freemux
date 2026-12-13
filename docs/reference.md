@@ -48,6 +48,7 @@
 | `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--verify "<cmd>"`, `--list`) |
 | `freemux parallel -b agy,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
 | `freemux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `freemux` skill across detected CLI & IDE skill folders |
+| `freemux setup <antigravity\|claude-desktop\|claude-code\|cursor> [--dry-run] [--remove] [--config <path>]` | One-command host IDE setup: configures `freemux serve` MCP entry (with backup) and installs the built-in skill |
 | `freemux doctor [--json] [--no-quota]` | Detect installed CLI backends with live quota/usage (`--no-quota` skips network/CLI quota lookups) |
 | `freemux sessions [source] [--json]` | List recent local IDE and agent CLI sessions with short IDs and titles |
 | `freemux list [--json]` | List configured roles (if using `freemux.toml`) |
@@ -57,7 +58,21 @@
 
 ## Optional: Connect to Your Manager IDE Over MCP
 
-Connect MCP only when you want Antigravity, Claude Desktop, or Claude Code to delegate tasks to worker agents automatically.
+Connect MCP only when you want Antigravity, Claude Desktop, Claude Code, or Cursor to delegate tasks to worker agents automatically.
+
+### One-Command Setup
+
+```bash
+freemux setup antigravity      # Configures ~/.gemini/config/mcp_config.json + skill
+freemux setup claude-desktop   # Configures Claude Desktop MCP JSON
+freemux setup claude-code      # Configures ~/.claude.json + Claude Code skill
+freemux setup cursor           # Configures ~/.cursor/mcp.json + shared .agents skill
+# Preview without writing (`--dry-run`) or cleanly uninstall (`--remove`):
+freemux setup cursor --dry-run
+freemux setup cursor --remove
+```
+
+Existing MCP servers and top-level JSON keys are preserved, and a `<config>.freemux-backup` file is created before modifying an existing config.
 
 ### Antigravity / Claude Desktop JSON snippet
 

@@ -51,7 +51,7 @@ freemux chain --steps "deepseek->opencode:safe-edit" --worktree "Fix stale cache
 | --- | --- | --- |
 | **Manager IDE** *(heavy thinking)* | **Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor** | Architecture, planning, core features, tricky debugging |
 | **Standalone TUI / CLI** *(0 setup)* | `fmx` / `freemux run` + `Ctrl+G` session bridge | Local Q&A, reviews, follow-ups on IDE chats, isolated worktree edits |
-| **Automated Subagents** *(optional MCP)* | `freemux serve` connected to your IDE | Hands-free delegation via `run_agent`, `run_chain`, `run_parallel`, and background `job_id`s |
+| **Automated Subagents** *(optional MCP)* | `freemux setup antigravity` (or `claude-desktop`, `claude-code`, `cursor`) / `freemux serve` | Hands-free delegation via `run_agent`, `run_chain`, `run_parallel`, and background `job_id`s |
 
 ### Security, Redaction & Quota Transparency
 
@@ -102,7 +102,6 @@ https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
 
 ## Roadmap
 
-- `freemux setup <antigravity|claude-desktop|claude-code|cursor>` one-command host installer
 - Persistent ACP (`opencode acp` / `kilo acp`) worker pool
 - Per-model quota history and smarter backend routing based on remaining quota
 

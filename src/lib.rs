@@ -18,6 +18,7 @@ mod resolver;
 mod roles;
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod sessions;
+mod setup;
 mod skills;
 #[cfg(feature = "tui")]
 mod tui;
@@ -44,6 +45,7 @@ use crate::sessions::{
 };
 #[cfg(feature = "tui")]
 use crate::sessions::{export_session_context, find_session};
+use crate::setup::{SetupOptions, SetupTarget, format_human_report, run_setup};
 use crate::skills::{
     EMBEDDED_SKILL_MD, SkillTargetKind, discover_all_skill_targets, install_skill_to,
     project_skill_path, remove_skill_at, status_for_path,
@@ -276,6 +278,29 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: Option<SkillAction>,
+    },
+    /// Configure freemux as an MCP server (and install its skill) in a Manager IDE
+    Setup {
+        /// Target host IDE (antigravity | claude-desktop | claude-code | cursor)
+        target: SetupTarget,
+        /// Optional freemux.toml path forwarded to `freemux serve --config <path>`
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override the target MCP config file path
+        #[arg(long)]
+        mcp_path: Option<PathBuf>,
+        /// Skip installing/removing the built-in `freemux` SKILL.md
+        #[arg(long)]
+        no_skill: bool,
+        /// Remove `freemux` from the host MCP config (and remove its skill unless --no-skill)
+        #[arg(long)]
+        remove: bool,
+        /// Show planned changes without writing any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -860,6 +885,32 @@ pub async fn run(entry: Entry) -> Result<()> {
             }
             if res.status != "success" {
                 std::process::exit(1);
+            }
+        }
+        Some(Commands::Setup {
+            target,
+            config,
+            mcp_path,
+            no_skill,
+            remove,
+            dry_run,
+            json: as_json,
+        }) => {
+            let exe_path = crate::config::strip_verbatim_prefix(std::env::current_exe()?);
+            let report = run_setup(SetupOptions {
+                target,
+                exe_path,
+                config_path: config,
+                mcp_path_override: mcp_path,
+                home_override: None,
+                install_skill: !no_skill,
+                remove,
+                dry_run,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_human_report(&report));
             }
         }
     }
