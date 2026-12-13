@@ -162,9 +162,9 @@ fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Result<boo
     )?;
     let has_tracked_diff = !tracked_patch.is_empty();
     if has_tracked_diff {
-        let patch_file =
-            std::env::temp_dir().join(format!("freemux-dirty-{}.diff", Uuid::new_v4()));
-        std::fs::write(&patch_file, &tracked_patch)?;
+        let patch_file = crate::config::private_temp_dir("worktree")?
+            .join(format!("freemux-dirty-{}.diff", Uuid::new_v4()));
+        crate::config::write_private_file(&patch_file, &tracked_patch)?;
         let patch_str = patch_file.to_string_lossy().into_owned();
         let apply_res = run_git(
             worktree_dir,
@@ -407,8 +407,9 @@ pub fn apply_worktree_changes(repo_root: &Path, worktree_path: &Path) -> Result<
         &git_stdout(worktree_path, &["diff", "--numstat", &base]).unwrap_or_default(),
     );
 
-    let patch_file = std::env::temp_dir().join(format!("freemux-patch-{}.diff", Uuid::new_v4()));
-    std::fs::write(&patch_file, patch.as_bytes())?;
+    let patch_file = crate::config::private_temp_dir("worktree")?
+        .join(format!("freemux-patch-{}.diff", Uuid::new_v4()));
+    crate::config::write_private_file(&patch_file, patch.as_bytes())?;
     let patch_str = patch_file.to_string_lossy().into_owned();
 
     let apply_res = run_git(repo_root, &["apply", "--3way", &patch_str])

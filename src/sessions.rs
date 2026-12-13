@@ -424,8 +424,9 @@ pub fn export_session_context(
         sanitize_file_part(&session.short_id),
         mode.short_tag()
     );
-    let out_path = std::env::temp_dir().join(filename);
-    fs::write(&out_path, md)
+    let out_dir = crate::config::private_temp_dir("sessions")?;
+    let out_path = out_dir.join(filename);
+    crate::config::write_private_file(&out_path, md.as_bytes())
         .with_context(|| format!("Failed to write IDE context file {}", out_path.display()))?;
     Ok(out_path)
 }

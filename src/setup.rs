@@ -304,25 +304,20 @@ fn backup_if_needed(path: &Path) -> Result<Option<PathBuf>> {
             path.display()
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(Some(backup))
 }
 
 fn write_json_atomic(path: &Path, root: &Value) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create parent directory for MCP config: {}",
-                parent.display()
-            )
-        })?;
-    }
     let formatted = format!(
         "{}\n",
         serde_json::to_string_pretty(root).context("Failed to serialize MCP config JSON")?
     );
-    std::fs::write(path, formatted)
+    crate::config::write_file_atomic(path, formatted.as_bytes(), false)
         .with_context(|| format!("Failed to write MCP config: {}", path.display()))
 }
 

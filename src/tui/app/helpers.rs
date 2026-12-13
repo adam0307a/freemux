@@ -363,7 +363,9 @@ pub(super) fn read_clipboard_image_to_temp_png() -> Result<Option<PathBuf>, Stri
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let out_path = std::env::temp_dir().join(format!("freemux-clip-{ts}.png"));
+    let out_dir =
+        crate::config::private_temp_dir("clipboard").unwrap_or_else(|_| std::env::temp_dir());
+    let out_path = out_dir.join(format!("freemux-clip-{ts}.png"));
 
     #[cfg(windows)]
     {
@@ -408,6 +410,8 @@ pub(super) fn read_clipboard_image_to_temp_png() -> Result<Option<PathBuf>, Stri
             .map_err(|e| format!("failed to run osascript: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         if stdout.contains("SAVED") && out_path.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
             return Ok(Some(out_path));
         }
         Ok(None)
@@ -426,7 +430,7 @@ pub(super) fn read_clipboard_image_to_temp_png() -> Result<Option<PathBuf>, Stri
                 && output.status.success()
                 && !output.stdout.is_empty()
             {
-                std::fs::write(&out_path, &output.stdout)
+                crate::config::write_private_file(&out_path, &output.stdout)
                     .map_err(|e| format!("failed to write clipboard PNG: {e}"))?;
                 return Ok(Some(out_path));
             }

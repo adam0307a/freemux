@@ -370,8 +370,9 @@ fn prepare_runtime_patch(
         return Ok((None, None));
     };
 
-    let tmp_path = std::env::temp_dir().join(format!("freemux-dsh-patch-{}.yml", Uuid::new_v4()));
-    std::fs::write(&tmp_path, yaml)?;
+    let tmp_path = crate::config::private_temp_dir("deepseek")?
+        .join(format!("freemux-dsh-patch-{}.yml", Uuid::new_v4()));
+    crate::config::write_private_file(&tmp_path, yaml.as_bytes())?;
     Ok((Some(TempFileGuard(tmp_path.clone())), Some(tmp_path)))
 }
 

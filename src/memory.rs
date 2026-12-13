@@ -609,10 +609,9 @@ pub fn export_memory_context(
         return Ok(None);
     };
 
-    let out_dir = std::env::temp_dir().join("freemux-memory");
-    fs::create_dir_all(&out_dir)?;
+    let out_dir = crate::config::private_temp_dir("memory")?;
     let out_path = out_dir.join(format!("{}.md", thread.id));
-    fs::write(&out_path, md)?;
+    crate::config::write_private_file(&out_path, md.as_bytes())?;
     Ok(Some(out_path))
 }
 

@@ -299,14 +299,17 @@ fn permission_json(mode: PermissionMode, allow_question: bool) -> String {
 }
 
 fn prepare_isolated_opencode_env(env: &mut Vec<(String, String)>) -> Result<Option<TempDirGuard>> {
-    let root = std::env::temp_dir().join(format!("freemux-opencode-{}", Uuid::new_v4()));
+    let root = crate::config::private_temp_dir("opencode")?.join(format!("run-{}", Uuid::new_v4()));
     let data_home = root.join("data");
     let state_home = root.join("state");
     let isolated_data = data_home.join("opencode");
     let isolated_state = state_home.join("opencode");
 
-    std::fs::create_dir_all(&isolated_data)?;
-    std::fs::create_dir_all(&isolated_state)?;
+    crate::config::ensure_private_dir(&root)?;
+    crate::config::ensure_private_dir(&data_home)?;
+    crate::config::ensure_private_dir(&state_home)?;
+    crate::config::ensure_private_dir(&isolated_data)?;
+    crate::config::ensure_private_dir(&isolated_state)?;
 
     if let Some(base_data) = default_xdg_dir("XDG_DATA_HOME", ".local/share") {
         copy_if_exists(
@@ -348,8 +351,10 @@ fn default_xdg_dir(env_key: &str, relative_home: &str) -> Option<PathBuf> {
 }
 
 fn copy_if_exists(src: &Path, dst: &Path) {
-    if src.is_file() {
-        let _ = std::fs::copy(src, dst);
+    if src.is_file()
+        && let Ok(bytes) = std::fs::read(src)
+    {
+        let _ = crate::config::write_private_file(dst, &bytes);
     }
 }
 

@@ -1,8 +1,17 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use uuid::Uuid;
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
@@ -39,8 +48,9 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         resolve_devin_cli().ok_or_else(|| anyhow!("CLI for backend 'devin' not found on PATH"))?;
 
     // `devin -p` prints only the answer; session id and model come from the export file.
-    let export_path =
-        std::env::temp_dir().join(format!("freemux-devin-{}.json", Uuid::new_v4().simple()));
+    let export_path = crate::config::private_temp_dir("devin")?
+        .join(format!("freemux-devin-{}.json", Uuid::new_v4().simple()));
+    let _export_guard = TempFileGuard(export_path.clone());
     let args = build_devin_args(&req, &export_path.to_string_lossy());
 
     let output = run_process(SpawnSpec {
@@ -58,7 +68,6 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let meta = std::fs::read_to_string(&export_path)
         .map(|raw| parse_devin_export(&raw))
         .unwrap_or_default();
-    let _ = std::fs::remove_file(&export_path);
 
     let text = output.stdout.trim().to_string();
     let stderr_excerpt = excerpt_stderr(&output.stderr);

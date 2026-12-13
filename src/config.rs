@@ -376,6 +376,154 @@ pub(crate) fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
     }
 }
 
+/// Ensure `path` exists with owner-only `0o700` permissions on Unix.
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("Failed to create directory: {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to set 0700 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Return a private per-user temporary subdirectory (`0o700` on Unix):
+/// `$XDG_RUNTIME_DIR/freemux/<subdir>` (Unix) -> `~/.freemux/tmp/<subdir>` -> `<temp_dir>/freemux/<subdir>`.
+pub(crate) fn private_temp_dir(subdir: &str) -> Result<PathBuf> {
+    let mut base_chain: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(unix))]
+    let xdg_runtime: Option<PathBuf> = None;
+
+    if let Some(runtime_dir) = xdg_runtime {
+        let root = runtime_dir.join("freemux");
+        base_chain.push(root.clone());
+        base_chain.push(root.join(subdir));
+    } else if let Some(home) = home_dir() {
+        let fm = home.join(".freemux");
+        let tmp = fm.join("tmp");
+        base_chain.push(fm);
+        base_chain.push(tmp.clone());
+        base_chain.push(tmp.join(subdir));
+    } else {
+        let root = std::env::temp_dir().join("freemux");
+        base_chain.push(root.clone());
+        base_chain.push(root.join(subdir));
+    }
+
+    for dir in &base_chain {
+        ensure_private_dir(dir)?;
+    }
+    base_chain
+        .pop()
+        .context("Failed to resolve private temp directory path")
+}
+
+/// Create or truncate `path` with owner-only `0o600` permissions on Unix.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("Failed to open private file: {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("Failed to write private file: {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to set 0600 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` via a sibling temp file (`sync_all` + `rename`).
+/// When `mode_0600` is true (or on newly created files), Unix mode is `0o600`; when `false` on an
+/// existing file, its prior Unix permissions are preserved.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+    }
+
+    #[cfg(unix)]
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("freemux");
+    let tmp_path = parent_dir.join(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<()> {
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("Failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if !mode_0600 && let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp_path, perms);
+    }
+    #[cfg(not(unix))]
+    let _ = mode_0600;
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to atomically replace {} via {}",
+                path.display(),
+                tmp_path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +845,65 @@ prompt_file = "{}"
             link_role.prompt_file = Some(PathBuf::from("agents/linked.md"));
             let link_err = cfg.resolve_role_prompt(&link_role).unwrap_err().to_string();
             assert!(link_err.contains("outside config directory"), "{link_err}");
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_existing_file_and_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.json");
+        std::fs::write(&target, b"{\"v\":1}\n").unwrap();
+
+        write_file_atomic(&target, b"{\"v\":2}\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":2}\n");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_private_file_creates_file_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("secret.md");
+        write_private_file(&target, b"top-secret").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "top-secret");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(target.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn private_temp_dir_creates_directory() {
+        let dir = private_temp_dir("test-unit").unwrap();
+        assert!(dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
         }
     }
 }
