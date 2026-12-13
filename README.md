@@ -4,6 +4,15 @@
 
 Download one ~12 MB Rust binary, run `fmx` (short for `freemux tui`), and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
+## Highlights
+
+- **Claude Code's memory, on other CLIs:** set `Memory` to `proj` on the `F3 Run` tab and `freemux` attaches the project's `CLAUDE.md` and the auto memory Claude Code writes for that repository, read fresh on every run. Your OpenCode, Codex or Kilo worker starts with what Claude already learned. Read-only. These notes go to the backend you pick.
+- **Secrets are redacted before context is shared:** in what `freemux` builds from your sessions, threads and notes, known API keys and tokens (`sk-` keys such as OpenAI and Anthropic, GitHub, Google, Slack, GitLab, Stripe, npm, Hugging Face, AWS access key ids), private key blocks and passwords inside connection URLs become `[REDACTED]`. It is a safety net, not a guarantee: plain `password=` or `.env` values, AWS secret keys and JWTs get through, and your prompt, attached files and `attach --raw` logs are sent as they are.
+- **Continue an IDE chat for 0 credits (`Ctrl+G`):** attach a recent Antigravity, Claude Code, Codex or agent CLI session straight from local disk, with no LLM calls.
+- **One conversation across CLIs:** start on one backend and continue on another in the same `[MUX]` thread. Failed attempts are noted so the next worker does not repeat them.
+- **You approve edits first:** run in an isolated `git worktree`, review the diff with `F6`, and optionally have your test command checked and failures handed back to the worker.
+- **Keep going when a free tier runs out:** automatic fallback chains, a live quota column per CLI, parallel second opinions and agent pipelines.
+
 <img width="1917" height="1013" alt="image" src="https://github.com/user-attachments/assets/00ecd6b6-667d-4c7b-bf24-491bd324d2b3" />
 *`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 22 built-in themes).*
 

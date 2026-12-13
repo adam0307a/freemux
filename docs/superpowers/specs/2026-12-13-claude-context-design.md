@@ -114,13 +114,17 @@ bölünmez: sığmayan not atlanır ve atlanan sayısı belirtilir.
 Bellek satırındaki etiket hangi kaynakların ekleneceğini söyler:
 
 ```text
-proj +md +CLAUDE +mem6 · 21 KB · 2t
-proj +CLAUDE +mem6/9 · 30 KB · 2t
+thread +Chat only · 36.6 KB
+proj +Claude memory · +Chat only · 37.4 KB
+proj +notes +CLAUDE.md +Claude memory 6/9 · 2t · 30 KB
+proj claude reads its own · 2t · 21 KB
 ```
 
-Form sütunu dar (değer için yaklaşık 30 karakter), bu yüzden kaynaklar başa
-yazılır; kesilen kısım sondaki boyut ve tur sayısı olur.
-`6/9`, dokuz nottan altısının sığdığı anlamına gelir. Backend yalnız `claude`
+İki mod aynı biçimde yazılır; proje modu yalnız başa kaynak ekler. Dar satırda
+kesilen kısım sondaki boyut ve tur sayısı olur. Geniş terminalde form sütunu
+büyür (46–72 sütun). `6/9`, dokuz nottan altısının sığdığı anlamına gelir.
+Run'a basınca etkinlik günlüğüne neyin eklendiğini söyleyen bir satır yazılır
+(`memory attached: Claude memory (2 files) · Chat only session`). Backend yalnız `claude`
 olduğu için atlanan parçalar etikette ve boyut tahmininde yer almaz.
 
 ## Uygulama
