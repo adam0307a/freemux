@@ -417,6 +417,7 @@ impl App {
                 .as_deref()
                 .and_then(|orig| self.cfg.agents.get(orig))
                 .and_then(|existing| existing.source_dir.clone()),
+            from_untrusted_project: false,
         };
         Ok((name, role))
     }
@@ -468,20 +469,28 @@ impl App {
                 return PathBuf::from(trimmed);
             }
         }
+        if let Some(global) = crate::config::default_global_config_path() {
+            return global;
+        }
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("freemux.toml")
     }
 
-    /// Write the configuration to disk and reload it so the in-memory config
-    /// path and prompt base directory match the file.
+    /// Write the configuration atomically to disk (excluding untrusted project-local roles and
+    /// pipelines) and reload it so the in-memory config path and prompt base directory match.
     pub(in crate::tui::app) fn persist_config(&mut self) -> Result<PathBuf, String> {
         let path = self.config_save_path();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let text = toml::to_string_pretty(&self.cfg).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        let mut to_save = self.cfg.clone();
+        to_save
+            .agents
+            .retain(|_, role| !role.from_untrusted_project);
+        to_save
+            .pipelines
+            .retain(|_, pipe| !pipe.from_untrusted_project);
+        let text = toml::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
+        crate::config::write_file_atomic(&path, text.as_bytes(), false)
+            .map_err(|e| e.to_string())?;
         if let Ok(reloaded) = AppConfig::load(Some(&path)) {
             self.cfg = reloaded;
             self.rebuild_roles();

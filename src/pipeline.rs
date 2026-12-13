@@ -215,6 +215,7 @@ pub fn resolve_pipeline_spec(
             description: None,
             stop_on_error: true,
             steps,
+            from_untrusted_project: false,
         },
     ))
 }
@@ -571,6 +572,7 @@ mod tests {
                 isolate_state: None,
                 fallback: Vec::new(),
                 source_dir: None,
+                from_untrusted_project: false,
             },
         );
         cfg.agents.insert(
@@ -588,6 +590,7 @@ mod tests {
                 isolate_state: None,
                 fallback: Vec::new(),
                 source_dir: None,
+                from_untrusted_project: false,
             },
         );
         cfg.pipelines.insert(
@@ -607,6 +610,7 @@ mod tests {
                         ..Default::default()
                     },
                 ],
+                from_untrusted_project: false,
             },
         );
         cfg

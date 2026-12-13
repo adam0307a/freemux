@@ -34,6 +34,7 @@ impl RoleTemplate {
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,
+            from_untrusted_project: false,
         }
     }
 }
@@ -401,6 +402,7 @@ pub fn parse_markdown_role(
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,
+            from_untrusted_project: false,
         },
         source_path: path.to_path_buf(),
         explicit_backend,

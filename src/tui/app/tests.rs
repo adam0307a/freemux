@@ -1617,3 +1617,49 @@ fn default_backend_idx_prefers_first_available_backend() {
     let draft = app.role_draft.as_ref().unwrap();
     assert_eq!(BackendKind::all()[draft.backend_idx], BackendKind::Claude);
 }
+
+#[test]
+fn persist_config_excludes_untrusted_project_roles_and_pipelines() {
+    use crate::config::PipelineConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let save_path = dir.path().join("global.toml");
+    let mut app = app_with_config_path(save_path.clone());
+    app.cfg.agents.insert(
+        "repo_role".to_string(),
+        crate::config::AgentRoleConfig {
+            description: None,
+            backend: BackendKind::Opencode,
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: Some(PermissionMode::ReadOnly),
+            prompt_file: None,
+            system_prompt: Some("untrusted".to_string()),
+            timeout_sec: None,
+            isolate_state: None,
+            fallback: Vec::new(),
+            source_dir: None,
+            from_untrusted_project: true,
+        },
+    );
+    app.cfg.pipelines.insert(
+        "repo_pipe".to_string(),
+        PipelineConfig {
+            description: None,
+            stop_on_error: true,
+            steps: Vec::new(),
+            from_untrusted_project: true,
+        },
+    );
+
+    // Save a trusted role via template quick-add -> triggers persist_config().
+    app.tab = Tab::Roles;
+    app.handle_key(key(KeyCode::Char('t')));
+    app.handle_key(key(KeyCode::Char('a')));
+
+    let written = std::fs::read_to_string(&save_path).unwrap();
+    assert!(written.contains("reviewer"));
+    assert!(!written.contains("repo_role"));
+    assert!(!written.contains("repo_pipe"));
+}

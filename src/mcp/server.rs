@@ -1338,6 +1338,7 @@ mod tests {
                     backend: Some(BackendKind::Deepseek),
                     ..Default::default()
                 }],
+                from_untrusted_project: false,
             },
         );
 
@@ -1683,6 +1684,7 @@ mod tests {
                 isolate_state: None,
                 fallback: Vec::new(),
                 source_dir: None,
+                from_untrusted_project: false,
             },
         );
         cfg.pipelines.insert(
@@ -1694,6 +1696,7 @@ mod tests {
                     agent: Some("unsafe_worker".to_string()),
                     ..Default::default()
                 }],
+                from_untrusted_project: false,
             },
         );
         let err = prepare_run(
@@ -1754,6 +1757,7 @@ mod tests {
                     verify: Some("cargo test".to_string()),
                     ..Default::default()
                 }],
+                from_untrusted_project: false,
             },
         );
         let cwd = std::env::current_dir()
