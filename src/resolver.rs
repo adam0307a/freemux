@@ -1,4 +1,6 @@
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
