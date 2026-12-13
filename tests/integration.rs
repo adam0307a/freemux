@@ -200,7 +200,6 @@ enabled = false
 
 [mcp]
 max_permission = "safe-edit"
-allow_verify = false
 
 [agents.helper]
 backend = "opencode"

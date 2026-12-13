@@ -117,14 +117,22 @@ pub struct McpConfig {
     /// Block MCP callers from attaching obvious secret/credential files (`.env`, `*.pem`, `*.key`,
     /// `~/.ssh/*`, `~/.aws/credentials`, `credentials.*`, etc.) while allowing templates like `.env.example`.
     pub block_sensitive_files: bool,
+    /// Optional workspace root allowlist for MCP `cwd` and attached `files` (canonicalized).
+    /// When empty, any existing directory is allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<PathBuf>,
+    /// Require `worktree = true` for any non-read-only MCP call (`safe-edit` / `yolo`).
+    pub require_worktree: bool,
 }
 
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
             max_permission: PermissionMode::SafeEdit,
-            allow_verify: true,
+            allow_verify: false,
             block_sensitive_files: true,
+            allowed_roots: Vec::new(),
+            require_worktree: false,
         }
     }
 }
@@ -492,7 +500,10 @@ prompt = "Fix: {{prev}}"
     fn mcp_config_defaults_and_parses_overrides() {
         let def = AppConfig::default();
         assert_eq!(def.mcp.max_permission, PermissionMode::SafeEdit);
-        assert!(def.mcp.allow_verify);
+        assert!(!def.mcp.allow_verify);
+        assert!(def.mcp.block_sensitive_files);
+        assert!(def.mcp.allowed_roots.is_empty());
+        assert!(!def.mcp.require_worktree);
         let serialized = toml::to_string(&def).unwrap();
         assert!(
             !serialized.contains("[mcp]"),
@@ -503,17 +514,22 @@ prompt = "Fix: {{prev}}"
         let toml_path = dir.path().join("freemux.toml");
         std::fs::write(
             &toml_path,
-            "[mcp]\nmax_permission = \"read-only\"\nallow_verify = false\n",
+            "[mcp]\nmax_permission = \"read-only\"\nallow_verify = true\nrequire_worktree = true\nallowed_roots = [\"/projects\"]\n",
         )
         .unwrap();
         let restricted = AppConfig::load(Some(&toml_path)).unwrap();
         assert_eq!(restricted.mcp.max_permission, PermissionMode::ReadOnly);
-        assert!(!restricted.mcp.allow_verify);
+        assert!(restricted.mcp.allow_verify);
+        assert!(restricted.mcp.require_worktree);
+        assert_eq!(
+            restricted.mcp.allowed_roots,
+            vec![PathBuf::from("/projects")]
+        );
 
         std::fs::write(&toml_path, "[mcp]\nmax_permission = \"yolo\"\n").unwrap();
         let permissive = AppConfig::load(Some(&toml_path)).unwrap();
         assert_eq!(permissive.mcp.max_permission, PermissionMode::Yolo);
-        assert!(permissive.mcp.allow_verify);
+        assert!(!permissive.mcp.allow_verify);
     }
 
     #[test]

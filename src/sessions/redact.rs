@@ -725,16 +725,37 @@ fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
 /// Returns `true` when `raw` looks like a secret-bearing file path (`.env`, private keys,
 /// SSH/AWS credentials, token/secret config files) that MCP callers should not attach blindly.
 pub fn is_sensitive_file_path(raw: &str) -> bool {
-    let segments: Vec<&str> = raw
-        .trim()
+    let trimmed = raw.trim();
+    // Strip Windows Alternate Data Streams (`file.ext::$DATA`) without stripping drive `C:`.
+    let colon_search_start = if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        2
+    } else {
+        0
+    };
+    let clean_raw = match trimmed[colon_search_start..].find(':') {
+        Some(rel_idx) => &trimmed[..colon_search_start + rel_idx],
+        None => trimmed,
+    };
+
+    let segments: Vec<&str> = clean_raw
         .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != ".")
         .collect();
     let Some(last) = segments.last() else {
         return false;
     };
     let file = last.to_ascii_lowercase();
     let parents = &segments[..segments.len().saturating_sub(1)];
+
+    if matches!(
+        file.as_str(),
+        ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".claude"
+    ) {
+        return true;
+    }
 
     if file == ".env" || file.starts_with(".env.") {
         let is_safe_template = matches!(
@@ -780,9 +801,29 @@ pub fn is_sensitive_file_path(raw: &str) -> bool {
         return true;
     }
 
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".gnupg")) {
+        return true;
+    }
+
     if parents.iter().any(|p| p.eq_ignore_ascii_case(".aws"))
         && matches!(file.as_str(), "credentials" | "config")
     {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".kube")) && file == "config" {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".docker")) && file == "config.json" {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case("gh")) && file == "hosts.yml" {
+        return true;
+    }
+
+    if parents.iter().any(|p| p.eq_ignore_ascii_case(".git")) && file == "config" {
         return true;
     }
 
@@ -805,6 +846,16 @@ pub fn is_sensitive_file_path(raw: &str) -> bool {
             | "kubeconfig"
             | "master.key"
             | "credentials.yml.enc"
+            | ".envrc"
+            | ".dev.vars"
+            | ".claude.json"
+            | ".pgpass"
+            | ".my.cnf"
+            | "terraform.tfstate"
+            | "terraform.tfstate.backup"
+            | "providers.json"
+            | "vault-token"
+            | ".vault-token"
     ) {
         return true;
     }
@@ -1146,16 +1197,32 @@ mod tests {
     fn detects_sensitive_file_paths_and_allows_safe_templates_and_source() {
         for sensitive in [
             ".env",
+            ".env/.",
+            r"C:\proj\.env::$DATA",
             "config/.env.local",
             r"C:\repo\.env.production",
             "server.pem",
             r"certs\priv.key",
             "keystore.p12",
+            "~/.ssh",
             "~/.ssh/id_ed25519",
+            "~/.ssh/id_ed25519/.",
             "C:\\Users\\dev\\.ssh\\id_rsa",
             "~/.ssh/deploy_key",
+            "~/.aws",
             "~/.aws/credentials",
             "~/.aws/config",
+            "~/.kube/config",
+            "~/.docker/config.json",
+            "~/.config/gh/hosts.yml",
+            "~/.claude.json",
+            "~/.cline/data/settings/providers.json",
+            "~/.gnupg/secring.gpg",
+            "~/.pgpass",
+            ".git/config",
+            "terraform.tfstate",
+            ".envrc",
+            ".dev.vars",
             ".npmrc",
             "~/.local/share/opencode/auth.json",
             "gcp-service-account.json",

@@ -335,7 +335,10 @@ pub async fn run_verify(
                 exit_code: out.exit_code,
                 timed_out: out.timed_out,
                 elapsed_ms: out.elapsed_ms,
-                output_tail: tail_chars(combined.trim(), VERIFY_TAIL_CHARS),
+                output_tail: crate::sessions::redact_secrets(&tail_chars(
+                    combined.trim(),
+                    VERIFY_TAIL_CHARS,
+                )),
             }
         }
         Err(e) => VerifyResult {
@@ -344,7 +347,9 @@ pub async fn run_verify(
             exit_code: None,
             timed_out: false,
             elapsed_ms: 0,
-            output_tail: format!("Failed to start verify command: {e}"),
+            output_tail: crate::sessions::redact_secrets(&format!(
+                "Failed to start verify command: {e}"
+            )),
         },
     }
 }
@@ -507,6 +512,13 @@ mod tests {
         assert!(!bad.passed);
         assert_eq!(bad.exit_code, Some(3));
         assert!(bad.output_tail.contains("boom"));
+
+        // Verify output is redacted before leaving the worktree runner.
+        let secret_cmd = format!("echo TOKEN={}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWx");
+        let redacted = run_verify(dir.path(), &secret_cmd, 30, None).await;
+        assert!(redacted.passed);
+        assert!(redacted.output_tail.contains("[REDACTED]"));
+        assert!(!redacted.output_tail.contains("51AbCdEfGhIjKlMnOpQrStUvWx"));
     }
 
     #[test]

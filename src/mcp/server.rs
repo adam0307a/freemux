@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -405,7 +405,7 @@ fn handle_tools_list() -> Value {
                         },
                         "verify": {
                             "type": "string",
-                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true (can be disabled for callers via [mcp] allow_verify = false). Defaults to [defaults] verify; pass \"\" to skip it. With [defaults] verify_retries set, a failing check is handed back to the same worker to fix that many times before the run is reported. The worktree is a fresh checkout: include dependency install steps if needed."
+                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true (disabled for callers by default unless [mcp] allow_verify = true is set). Defaults to [defaults] verify; pass \"\" to skip it. With [defaults] verify_retries set, a failing check is handed back to the same worker to fix that many times before the run is reported. The worktree is a fresh checkout: include dependency install steps if needed."
                         }
                     },
                     "required": ["prompt", "cwd"]
@@ -723,19 +723,82 @@ fn validate_mcp_verify(
     Ok(())
 }
 
+fn canonicalize_existing(path: &Path) -> std::result::Result<PathBuf, String> {
+    std::fs::canonicalize(path)
+        .map(crate::config::strip_verbatim_prefix)
+        .map_err(|e| format!("Failed to resolve path '{}': {e}", path.display()))
+}
+
+fn is_within_allowed_roots(canon_target: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(crate::config::strip_verbatim_prefix)
+            .is_ok_and(|canon_root| canon_target.starts_with(&canon_root))
+    })
+}
+
+fn validate_mcp_cwd(cfg: &AppConfig, cwd: &Path, context: &str) -> std::result::Result<(), String> {
+    if cfg.mcp.allowed_roots.is_empty() {
+        return Ok(());
+    }
+    let canon_cwd = canonicalize_existing(cwd)?;
+    if !is_within_allowed_roots(&canon_cwd, &cfg.mcp.allowed_roots) {
+        return Err(format!(
+            "{context}: working directory '{}' is outside [mcp] allowed_roots in freemux.toml.",
+            cwd.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_worktree(
+    cfg: &AppConfig,
+    permission: PermissionMode,
+    worktree: bool,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if cfg.mcp.require_worktree && permission != PermissionMode::ReadOnly && !worktree {
+        return Err(format!(
+            "{context}: non-read-only permission '{permission}' requires worktree: true when [mcp] require_worktree = true in freemux.toml."
+        ));
+    }
+    Ok(())
+}
+
 fn validate_mcp_files(
     cfg: &AppConfig,
+    cwd: &Path,
     files: &[String],
     context: &str,
 ) -> std::result::Result<(), String> {
-    if !cfg.mcp.block_sensitive_files {
-        return Ok(());
-    }
     for file in files {
-        if crate::sessions::is_sensitive_file_path(file) {
+        if cfg.mcp.block_sensitive_files && crate::sessions::is_sensitive_file_path(file) {
             return Err(format!(
                 "{context}: attaching sensitive file '{file}' is blocked by [mcp] block_sensitive_files = true in freemux.toml."
             ));
+        }
+        let joined = if Path::new(file).is_absolute() {
+            PathBuf::from(file)
+        } else {
+            cwd.join(file)
+        };
+        if let Ok(canon) = std::fs::canonicalize(&joined).map(crate::config::strip_verbatim_prefix)
+        {
+            if cfg.mcp.block_sensitive_files
+                && crate::sessions::is_sensitive_file_path(&canon.to_string_lossy())
+            {
+                return Err(format!(
+                    "{context}: attaching sensitive file '{file}' (resolves to '{}') is blocked by [mcp] block_sensitive_files = true in freemux.toml.",
+                    canon.display()
+                ));
+            }
+            if !cfg.mcp.allowed_roots.is_empty()
+                && !is_within_allowed_roots(&canon, &cfg.mcp.allowed_roots)
+            {
+                return Err(format!(
+                    "{context}: attached file '{file}' resolves outside [mcp] allowed_roots in freemux.toml."
+                ));
+            }
         }
     }
     Ok(())
@@ -765,8 +828,6 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
     if args.prompt.trim().is_empty() {
         return Err("Parameter 'prompt' must not be empty.".to_string());
     }
-    validate_mcp_verify(cfg, args.verify.as_deref(), "run_chain")?;
-    validate_mcp_files(cfg, &args.files, "run_chain")?;
     let cwd_path = PathBuf::from(&args.cwd);
     if !cwd_path.is_dir() {
         return Err(format!(
@@ -774,6 +835,9 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             args.cwd
         ));
     }
+    validate_mcp_cwd(cfg, &cwd_path, "run_chain")?;
+    validate_mcp_verify(cfg, args.verify.as_deref(), "run_chain")?;
+    validate_mcp_files(cfg, &cwd_path, &args.files, "run_chain")?;
 
     let (pipeline_name, resolved_steps, default_stop) = match (args.pipeline, args.steps) {
         (Some(name), _) => {
@@ -841,6 +905,13 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             .or_else(|| role.and_then(|r| r.permission))
             .unwrap_or(cfg.defaults.permission);
         validate_mcp_permission(cfg, effective_perm, &format!("Step {}", idx + 1))?;
+        let effective_worktree = step.worktree || args.worktree;
+        validate_mcp_worktree(
+            cfg,
+            effective_perm,
+            effective_worktree,
+            &format!("Step {}", idx + 1),
+        )?;
     }
 
     Ok(PipelineRequest {
@@ -914,10 +985,12 @@ fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest,
             serde_json::from_value(task).map_err(|e| format!("Invalid task {}: {e}", idx + 1))?;
         let task_ctx = format!("Task {}", idx + 1);
         validate_mcp_verify(cfg, run_args.verify.as_deref(), &task_ctx)?;
-        validate_mcp_files(cfg, &run_args.files, &task_ctx)?;
         let request =
             resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
+        validate_mcp_cwd(cfg, &request.cwd, &task_ctx)?;
+        validate_mcp_files(cfg, &request.cwd, &request.files, &task_ctx)?;
         validate_mcp_permission(cfg, request.permission, &task_ctx)?;
+        validate_mcp_worktree(cfg, request.permission, request.worktree, &task_ctx)?;
         let label = explicit_label.unwrap_or_else(|| match &request.agent_name {
             Some(agent) => format!("{}:{agent}", idx + 1),
             None => format!("{}:{}", idx + 1, request.backend),
@@ -973,9 +1046,11 @@ fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedR
             let parsed: RunAgentArgs = serde_json::from_value(raw_args)
                 .map_err(|e| format!("Invalid arguments for run_agent: {e}"))?;
             validate_mcp_verify(cfg, parsed.verify.as_deref(), "run_agent")?;
-            validate_mcp_files(cfg, &parsed.files, "run_agent")?;
             let req = resolve_run_request(cfg, parsed)?;
+            validate_mcp_cwd(cfg, &req.cwd, "run_agent")?;
+            validate_mcp_files(cfg, &req.cwd, &req.files, "run_agent")?;
             validate_mcp_permission(cfg, req.permission, "run_agent")?;
+            validate_mcp_worktree(cfg, req.permission, req.worktree, "run_agent")?;
             Ok(PreparedRun::Agent(Box::new(req)))
         }
         "run_chain" => Ok(PreparedRun::Chain(Box::new(prepare_chain(cfg, raw_args)?))),
@@ -1668,5 +1743,153 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn mcp_allow_verify_defaults_to_false_and_can_be_opted_in() {
+        let mut cfg = AppConfig::default();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "worktree": true, "verify": "echo hi" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_verify"), "{err}");
+
+        cfg.mcp.allow_verify = true;
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "worktree": true, "verify": "echo hi" })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mcp_allowed_roots_and_require_worktree_are_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.txt"), "outside").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.mcp.allowed_roots = vec![allowed.clone()];
+        cfg.mcp.require_worktree = true;
+
+        // `cwd` outside `allowed_roots` is blocked across all run tools.
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": outside }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allowed_roots"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "steps": "opencode", "prompt": "x", "cwd": outside }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allowed_roots"), "{err}");
+
+        // Attached file resolving outside `allowed_roots` is blocked too.
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({
+                "backend": "opencode",
+                "prompt": "x",
+                "cwd": allowed,
+                "files": ["../outside/notes.txt"]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allowed_roots"), "{err}");
+
+        // `require_worktree = true` allows read-only without worktree, but blocks edits without it.
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": allowed, "permission": "read-only" })
+            )
+            .is_ok()
+        );
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": allowed, "permission": "safe-edit" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("require_worktree"), "{err}");
+
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": allowed, "permission": "safe-edit", "worktree": true })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mcp_block_sensitive_files_resolves_traversal_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let real_env = outside.join(".env");
+        std::fs::write(&real_env, "API_KEY=secret123").unwrap();
+
+        let cfg = AppConfig::default();
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({
+                "backend": "opencode",
+                "prompt": "x",
+                "cwd": workspace,
+                "files": ["../outside/.env"]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("block_sensitive_files"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let innocent = workspace.join("readme.txt");
+            std::os::unix::fs::symlink(&real_env, &innocent).unwrap();
+            let err = prepare_run(
+                &cfg,
+                "run_agent",
+                json!({
+                    "backend": "opencode",
+                    "prompt": "x",
+                    "cwd": workspace,
+                    "files": ["readme.txt"]
+                }),
+            )
+            .err()
+            .unwrap();
+            assert!(err.contains("block_sensitive_files"), "{err}");
+        }
     }
 }
