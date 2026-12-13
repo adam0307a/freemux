@@ -19,6 +19,9 @@ use crate::parallel::{
 use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub(crate) const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 32;
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Normalized input parameters shared by MCP `run_agent` and CLI `freemux run`.
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +193,63 @@ pub fn resolve_run_request(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len().saturating_add(nl) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = chunk.len();
+        if !oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(BoundedLine::TooLong);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(BoundedLine::Line(line)),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
+}
+
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdio.
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     crate::quota::set_enabled(cfg.quota.enabled);
@@ -200,7 +260,7 @@ pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
         crate::quota::enable_background_refresh();
     }
     let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
 
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let writer_task = tokio::spawn(async move {
@@ -218,7 +278,40 @@ pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
         }
     });
 
-    while let Some(line) = lines.next_line().await? {
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut in_flight = tokio::task::JoinSet::new();
+
+    loop {
+        while in_flight.try_join_next().is_some() {}
+        let line = match read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "Invalid Request: line exceeds maximum size of {MAX_JSONRPC_LINE_BYTES} bytes"
+                        )
+                    }
+                });
+                let _ = tx.send(err.to_string()).await;
+                continue;
+            }
+            BoundedLine::InvalidUtf8 => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                });
+                let _ = tx.send(err.to_string()).await;
+                continue;
+            }
+            BoundedLine::Line(line) => line,
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -233,14 +326,42 @@ pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
             continue;
         };
 
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            if let Some(id) = req.get("id").cloned().filter(|v| !v.is_null()) {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!(
+                            "Server busy: too many concurrent MCP requests (limit {MAX_CONCURRENT_REQUESTS}); retry or use background: true."
+                        )
+                    }
+                });
+                let _ = tx.send(err.to_string()).await;
+            }
+            continue;
+        };
+
         let cfg_clone = Arc::clone(&cfg);
         let tx_clone = tx.clone();
-        tokio::spawn(async move {
-            if let Some(resp) = handle_jsonrpc_message(&cfg_clone, req).await {
+        let cancel_rx = shutdown_rx.clone();
+        in_flight.spawn(async move {
+            let _permit = permit;
+            if let Some(resp) =
+                handle_jsonrpc_message_with_cancel(&cfg_clone, req, Some(cancel_rx)).await
+            {
                 let _ = tx_clone.send(resp.to_string()).await;
             }
         });
     }
+
+    let _ = shutdown_tx.send(true);
+    let _ = JOBS.cancel_all_and_wait(SHUTDOWN_GRACE).await;
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while in_flight.join_next().await.is_some() {}
+    })
+    .await;
 
     drop(tx);
     let _ = writer_task.await;
@@ -248,7 +369,16 @@ pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
 }
 
 /// Process one JSON-RPC message. Returns `None` for notifications (requests without `id`).
-pub async fn handle_jsonrpc_message(cfg: &AppConfig, req: Value) -> Option<Value> {
+#[cfg(test)]
+async fn handle_jsonrpc_message(cfg: &AppConfig, req: Value) -> Option<Value> {
+    handle_jsonrpc_message_with_cancel(cfg, req, None).await
+}
+
+async fn handle_jsonrpc_message_with_cancel(
+    cfg: &AppConfig,
+    req: Value,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -263,7 +393,7 @@ pub async fn handle_jsonrpc_message(cfg: &AppConfig, req: Value) -> Option<Value
         "initialize" => Ok(handle_initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => Ok(handle_tools_call(cfg, &params).await),
+        "tools/call" => Ok(handle_tools_call_with_cancel(cfg, &params, cancel).await),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
 
@@ -559,7 +689,11 @@ fn handle_tools_list() -> Value {
     })
 }
 
-async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
+async fn handle_tools_call_with_cancel(
+    cfg: &AppConfig,
+    params: &Value,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let raw_args = params
         .get("arguments")
@@ -619,13 +753,16 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
                 .get("background")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let prepared = match prepare_run(cfg, name, raw_args) {
+            let mut prepared = match prepare_run(cfg, name, raw_args) {
                 Ok(p) => p,
                 Err(msg) => return tool_error(msg),
             };
             if background {
                 start_background_job(cfg, name, prepared)
             } else {
+                if let Some(rx) = cancel {
+                    prepared.set_cancel(rx);
+                }
                 execute_prepared(cfg, prepared).await
             }
         }
@@ -900,6 +1037,14 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             return Err("Either 'pipeline' or 'steps' must be provided.".to_string());
         }
     };
+
+    if resolved_steps.len() > crate::pipeline::MAX_PIPELINE_STEPS {
+        return Err(format!(
+            "run_chain accepts at most {} steps (got {}).",
+            crate::pipeline::MAX_PIPELINE_STEPS,
+            resolved_steps.len()
+        ));
+    }
 
     for (idx, step) in resolved_steps.iter().enumerate() {
         let role = step.agent.as_deref().and_then(|name| cfg.agents.get(name));
@@ -1964,5 +2109,51 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversized_and_resumes_next_line() {
+        let input = format!("hello\n{}\nworld\r\n", "a".repeat(48));
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(input.into_bytes()));
+        assert_eq!(
+            read_bounded_line(&mut reader, 32).await.unwrap(),
+            BoundedLine::Line("hello".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 32).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 32).await.unwrap(),
+            BoundedLine::Line("world".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 32).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn mcp_chain_enforces_max_pipeline_steps() {
+        let cfg = AppConfig::default();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let steps: Vec<String> = (0..=crate::pipeline::MAX_PIPELINE_STEPS)
+            .map(|_| "opencode".to_string())
+            .collect();
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({
+                "steps": steps,
+                "prompt": "x",
+                "cwd": cwd
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("at most 16 steps"), "{err}");
     }
 }

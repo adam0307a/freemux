@@ -19,6 +19,9 @@ use crate::mcp::server::{RunAgentArgs, resolve_run_request};
 use crate::process::ProcessEvent;
 use crate::worktree::WorktreeDiff;
 
+/// Maximum number of sequential steps permitted in an MCP `run_chain` invocation.
+pub const MAX_PIPELINE_STEPS: usize = 16;
+
 /// Normalized pipeline execution request.
 #[derive(Debug, Clone)]
 pub struct PipelineRequest {

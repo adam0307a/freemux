@@ -183,6 +183,32 @@ impl JobStore {
         Ok(job.snapshot(id))
     }
 
+    /// Cancel all currently running jobs and wait up to `grace` for them to finish cleaning up.
+    /// Returns the number of running jobs signalled.
+    pub async fn cancel_all_and_wait(&self, grace: Duration) -> usize {
+        let waiters: Vec<watch::Receiver<bool>> = {
+            let jobs = self.lock();
+            jobs.values()
+                .filter(|job| job.response.is_none())
+                .map(|job| {
+                    let _ = job.cancel_tx.send(true);
+                    job.done_rx.clone()
+                })
+                .collect()
+        };
+        let count = waiters.len();
+        if count == 0 {
+            return 0;
+        }
+        let _ = tokio::time::timeout(grace, async {
+            for mut rx in waiters {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        })
+        .await;
+        count
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, JobEntry>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -261,5 +287,28 @@ mod tests {
     fn unknown_job_is_an_error() {
         assert!(JOBS.status(Some("job_missing")).is_err());
         assert!(JOBS.cancel("job_missing").is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_all_and_wait_stops_running_jobs() {
+        let store: &'static JobStore = Box::leak(Box::new(JobStore::default()));
+        let mut ids = Vec::new();
+        for idx in 0..2 {
+            let id = store
+                .start("run_agent", format!("job-{idx}"), |mut cancel| async move {
+                    let _ = cancel.wait_for(|c| *c).await;
+                    json!({ "content": [], "isError": true })
+                })
+                .unwrap();
+            ids.push(id);
+        }
+
+        let signalled = store.cancel_all_and_wait(Duration::from_secs(5)).await;
+        assert_eq!(signalled, 2);
+        for id in &ids {
+            let snap = store.status(Some(id)).unwrap();
+            assert_eq!(snap["status"], "cancelled", "{snap}");
+        }
+        assert_eq!(store.cancel_all_and_wait(Duration::from_secs(1)).await, 0);
     }
 }
