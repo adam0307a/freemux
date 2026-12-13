@@ -12,7 +12,7 @@ use crate::backends::{
     BackendKind, PermissionMode, RunRequest, detect_all_backends, execute_backend,
     with_testing_instruction,
 };
-use crate::config::{AppConfig, PipelineStepConfig};
+use crate::config::{AgentRoleConfig, AppConfig, PipelineStepConfig};
 use crate::parallel::{
     DEFAULT_MAX_CONCURRENCY, MAX_PARALLEL_TASKS, ParallelRequest, ParallelTask, execute_parallel,
 };
@@ -53,6 +53,21 @@ pub struct RunAgentArgs {
     /// An empty string disables `[defaults] verify` for this run.
     #[serde(default)]
     pub verify: Option<String>,
+}
+
+/// Backends tried after the primary one: the caller's list, else the role's, else the default.
+pub fn fallback_for(
+    cfg: &AppConfig,
+    role: Option<&AgentRoleConfig>,
+    explicit: &[BackendKind],
+) -> Vec<BackendKind> {
+    if !explicit.is_empty() {
+        return explicit.to_vec();
+    }
+    match role {
+        Some(r) if !r.fallback.is_empty() => r.fallback.clone(),
+        _ => cfg.defaults.fallback.clone(),
+    }
 }
 
 /// Resolve an MCP/CLI invocation against `AppConfig` and validate `cwd`.
@@ -161,15 +176,7 @@ pub fn resolve_run_request(
             .isolate_state
             .or_else(|| role.and_then(|r| r.isolate_state))
             .unwrap_or(cfg.defaults.isolate_state),
-        fallback: if !args.fallback.is_empty() {
-            args.fallback
-        } else if let Some(r) = role
-            && !r.fallback.is_empty()
-        {
-            r.fallback.clone()
-        } else {
-            cfg.defaults.fallback.clone()
-        },
+        fallback: fallback_for(cfg, role, &args.fallback),
         worktree: args.worktree,
         verify,
         verify_retries,

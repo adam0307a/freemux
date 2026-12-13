@@ -1,5 +1,6 @@
 //! TUI application state, key handling and subagent run orchestration.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,8 +17,9 @@ use crate::backends::{
     BackendInfo, BackendKind, PermissionMode, RunResult, detect_all_backends, execute_backend,
     is_image_path,
 };
+use crate::claude_context::{self, ClaudeContext, Include};
 use crate::config::{AgentRoleConfig, AppConfig};
-use crate::mcp::server::{RunAgentArgs, resolve_run_request};
+use crate::mcp::server::{RunAgentArgs, fallback_for, resolve_run_request};
 use crate::memory::{self, FreemuxThread, ImportedSessionSnapshot, MemoryMode};
 use crate::process::ProcessEvent;
 use crate::roles::parse_permission;
@@ -44,6 +46,9 @@ use super::theme::ThemeKind;
 
 const MAX_ACTIVITY_LINES: usize = 1000;
 const ESC_INTERRUPT_WINDOW: Duration = Duration::from_millis(1500);
+const CLAUDE_RESCAN: Duration = Duration::from_secs(2);
+/// When it was read, for which cwd and sources, and what was found.
+type ClaudeCache = (Instant, String, Include, ClaudeContext);
 const PERMISSIONS: [PermissionMode; 3] = [
     PermissionMode::ReadOnly,
     PermissionMode::SafeEdit,
@@ -1077,6 +1082,9 @@ pub struct App {
     pub ide_context: Option<AttachedIdeContext>,
     pub memory_mode: MemoryMode,
     memory_mode_path: Option<PathBuf>,
+    /// Home directory whose `.claude` is read; `None` in unit tests.
+    claude_home: Option<PathBuf>,
+    claude_cache: RefCell<Option<ClaudeCache>>,
     pub thread: FreemuxThread,
     pub session: TextInput,
     pub prompt: TextArea,
@@ -1192,6 +1200,12 @@ impl App {
             ide_context: None,
             memory_mode: MemoryMode::Thread,
             memory_mode_path: None,
+            claude_home: if cfg!(test) {
+                None
+            } else {
+                crate::config::home_dir()
+            },
+            claude_cache: RefCell::new(None),
             thread: FreemuxThread::new(if cwd.is_empty() { None } else { Some(cwd.clone()) }),
             session: TextInput::default(),
             prompt: TextArea::default(),
@@ -1374,6 +1388,62 @@ impl App {
         self.backend_idx
             .checked_sub(1)
             .and_then(|i| BackendKind::all().get(i).copied())
+    }
+
+    /// Working directory a run would use: the form's, else the process's.
+    pub fn run_cwd(&self) -> String {
+        let cwd = self.cwd.value();
+        if cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            cwd.trim().to_string()
+        }
+    }
+
+    /// A chain may visit any backend, so it carries everything.
+    fn claude_include(&self) -> Include {
+        if !self.chain.value().trim().is_empty() {
+            return Include::ALL;
+        }
+        let role = self
+            .role_idx
+            .checked_sub(1)
+            .and_then(|i| self.roles.get(i))
+            .map(|(_, role)| role);
+        let mut backends: Vec<BackendKind> = self.effective_backend().into_iter().collect();
+        backends.extend(fallback_for(&self.cfg, role, &[]));
+        Include::for_run(&backends, self.worktree_enabled)
+    }
+
+    /// What the next run would attach, read from disk now.
+    fn read_claude_context(&self) -> ClaudeContext {
+        match &self.claude_home {
+            Some(home) if self.memory_mode == MemoryMode::ThreadAndProject => {
+                let cwd = self.run_cwd();
+                claude_context::collect(home, Path::new(&cwd), self.claude_include())
+            }
+            _ => ClaudeContext::default(),
+        }
+    }
+
+    /// The same for the Memory row, which asks on every frame.
+    pub fn claude_context_preview(&self) -> ClaudeContext {
+        if self.claude_home.is_none() || self.memory_mode != MemoryMode::ThreadAndProject {
+            return ClaudeContext::default();
+        }
+        let (cwd, include) = (self.run_cwd(), self.claude_include());
+        if let Some((at, c, i, context)) = self.claude_cache.borrow().as_ref()
+            && *c == cwd
+            && *i == include
+            && at.elapsed() < CLAUDE_RESCAN
+        {
+            return context.clone();
+        }
+        let context = self.read_claude_context();
+        *self.claude_cache.borrow_mut() = Some((Instant::now(), cwd, include, context.clone()));
+        context
     }
 
     pub fn permission_choice(&self) -> Option<PermissionMode> {
@@ -4237,20 +4307,18 @@ impl App {
             return;
         }
 
-        let cwd = self.cwd.value();
-        let cwd = if cwd.trim().is_empty() {
-            std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| ".".to_string())
-        } else {
-            cwd.trim().to_string()
-        };
+        let cwd = self.run_cwd();
 
         let mut files = parse_attached_files(&self.files.value());
         let mut memory_attached = false;
-        if let Ok(Some(mem_path)) =
-            memory::export_memory_context(&self.thread, Path::new(&cwd), None, self.memory_mode)
-        {
+        // Read fresh for the run: the cached copy is only for the Memory row.
+        let claude = self.read_claude_context();
+        if let Ok(Some(mem_path)) = memory::export_memory_context(
+            &self.thread,
+            Path::new(&cwd),
+            Some(&claude),
+            self.memory_mode,
+        ) {
             let mem_str = mem_path.to_string_lossy().replace('\\', "/");
             if !mem_str.is_empty() && !files.iter().any(|f| f == &mem_str) {
                 files.insert(0, mem_str);
@@ -4964,6 +5032,36 @@ mod tests {
         let mut next = test_app();
         next.restore_memory_mode(path);
         assert_eq!(next.memory_mode, MemoryMode::ThreadAndProject);
+    }
+
+    #[test]
+    fn claude_context_follows_mode_and_backend() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join("CLAUDE.md"), "rules").unwrap();
+
+        let mut app = test_app();
+        app.claude_home = Some(home.path().to_path_buf());
+        app.cwd = TextInput::new(&repo.path().display().to_string());
+        let pick = |app: &mut App, kind: BackendKind| {
+            app.backend_idx = 1 + BackendKind::all().iter().position(|b| *b == kind).unwrap();
+        };
+
+        pick(&mut app, BackendKind::Opencode);
+        assert!(app.read_claude_context().is_empty(), "thread mode adds nothing");
+        app.memory_mode = MemoryMode::ThreadAndProject;
+        assert_eq!(app.read_claude_context().claude_md.as_deref(), Some("rules"));
+        pick(&mut app, BackendKind::Claude);
+        assert!(app.read_claude_context().is_empty());
+        app.cfg.defaults.fallback = vec![BackendKind::Opencode];
+        assert!(app.read_claude_context().claude_md.is_some(), "fallback needs it");
+        app.cfg.defaults.fallback.clear();
+        app.worktree_enabled = true;
+        assert!(app.read_claude_context().claude_md.is_some(), "worktree needs it");
+        app.worktree_enabled = false;
+        app.chain = TextInput::new("opencode,claude");
+        assert!(app.read_claude_context().claude_md.is_some(), "a chain carries all");
     }
 
     #[test]

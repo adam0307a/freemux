@@ -350,6 +350,7 @@ pub fn render_memory_markdown(
 
 /// [`render_memory_markdown`] plus what Claude Code knows about the project, which only
 /// project mode carries.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub fn render_with_claude(
     thread: &FreemuxThread,
     project_memory: Option<&str>,

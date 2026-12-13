@@ -2457,21 +2457,28 @@ fn selector_value(app: &App, field: FieldId) -> String {
                     (None, _) => format!("thread ({n}t · {mem_tag})"),
                 },
                 crate::memory::MemoryMode::ThreadAndProject => {
-                    let has_proj = crate::memory::project_memory_path(std::path::Path::new(
-                        app.cwd.value().trim(),
-                    ))
-                    .is_file();
-                    let proj_tag = if has_proj { "+md" } else { "no .md" };
-                    let mut parts = Vec::new();
+                    let claude = app.claude_context_preview();
+                    let mut sources = Vec::new();
+                    if crate::memory::project_memory_path(std::path::Path::new(&app.run_cwd()))
+                        .is_file()
+                    {
+                        sources.push("+md".to_string());
+                    }
+                    sources.extend(claude.tags());
+                    if sources.is_empty() {
+                        sources.push("no notes".to_string());
+                    }
+                    // Sources first: the row is narrow and its end is what gets cut off.
+                    let mut label = format!("proj {}", sources.join(" "));
+                    let total = mem_bytes + claude.len_bytes();
+                    if total > 0 {
+                        label.push_str(&format!(" · {}", format_size_kb(total)));
+                    }
+                    label.push_str(&format!(" · {n}t"));
                     if let Some(b) = base_tag {
-                        parts.push(b);
+                        label.push_str(&format!(" · {b}"));
                     }
-                    parts.push(format!("{n}t"));
-                    if !mem_tag.is_empty() {
-                        parts.push(mem_tag);
-                    }
-                    parts.push(proj_tag.to_string());
-                    format!("thread+proj ({})", parts.join(" · "))
+                    label
                 }
             }
         }
