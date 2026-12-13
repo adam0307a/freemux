@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- End-to-end black-box integration tests in `tests/integration.rs` covering CLI subcommands (`doctor`, `list`, `chain --list`, `run` with `--worktree` + `--verify` + `--fallback`, `chain`, `parallel`), dirty worktree diff isolation, and the MCP stdio JSON-RPC server (`[mcp]` guardrails and background `job_result`).
+- GitHub issue & PR templates (`.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`), `CODE_OF_CONDUCT.md`, headless `cargo test --no-default-features --locked` CI execution, and release binary size reporting to `$GITHUB_STEP_SUMMARY`.
 - Dirty worktree snapshot support in `src/worktree.rs`: uncommitted tracked edits and non-ignored untracked files are committed as a detached baseline inside temporary worktrees so workers see current local edits while diffing/applying only the worker's delta.
 - Formal `BackendCapabilities` matrix (`src/backends/mod.rs`) exposed on `BackendInfo` (`freemux doctor --json`, MCP `list_backends`), displayed in the `F1 Backends` detail pane, and reused by `export_session_context` for `attach --raw` eligibility.
 - `[mcp]` guardrails in `freemux.toml`: `max_permission` (defaults to `"safe-edit"`) and `allow_verify` (defaults to `true`) enforced across `run_agent`, `run_chain`, and `run_parallel` without restricting local CLI or TUI runs.

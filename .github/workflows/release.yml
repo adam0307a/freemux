@@ -78,6 +78,35 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Report binary sizes (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $dir = "target/${{ matrix.target }}/release"
+          Add-Content $env:GITHUB_STEP_SUMMARY "### ${{ matrix.asset_target }} Binary Sizes"
+          Add-Content $env:GITHUB_STEP_SUMMARY "| Binary | Size (MB) | Bytes |"
+          Add-Content $env:GITHUB_STEP_SUMMARY "| :--- | ---: | ---: |"
+          foreach ($name in @("freemux.exe", "fmx.exe")) {
+            $item = Get-Item "$dir/$name"
+            Add-Content $env:GITHUB_STEP_SUMMARY ('| `{0}` | {1:N2} | {2} |' -f $name, ($item.Length / 1MB), $item.Length)
+          }
+
+      - name: Report binary sizes (macOS / Linux)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          DIR="target/${{ matrix.target }}/release"
+          {
+            echo "### ${{ matrix.asset_target }} Binary Sizes"
+            echo "| Binary | Size (MB) | Bytes |"
+            echo "| :--- | ---: | ---: |"
+            for name in freemux fmx; do
+              bytes=$(wc -c < "${DIR}/${name}" | tr -d ' ')
+              mb=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+              echo "| \`${name}\` | ${mb} | ${bytes} |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Package release archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh

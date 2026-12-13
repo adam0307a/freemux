@@ -1,0 +1,652 @@
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn freemux_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_freemux")
+}
+
+fn write_config(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("freemux.toml");
+    std::fs::write(&path, body).expect("write freemux.toml");
+    path
+}
+
+fn write_mock_cli(dir: &Path, name: &str, windows_cmd: &str, unix_sh: &str) {
+    #[cfg(windows)]
+    {
+        let _ = unix_sh;
+        let path = dir.join(format!("{name}.cmd"));
+        let normalized = windows_cmd.replace("\r\n", "\n").replace('\n', "\r\n");
+        std::fs::write(&path, normalized).expect("write mock .cmd");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = windows_cmd;
+        let path = dir.join(name);
+        std::fs::write(&path, unix_sh).expect("write mock shell script");
+        let mut perms = std::fs::metadata(&path).expect("stat mock").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod 755 mock");
+    }
+}
+
+fn path_with_mock(dir: &Path) -> OsString {
+    let mut entries = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        entries.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(entries).expect("join PATH entries")
+}
+
+fn git_ok(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
+        args,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn send_line(stdin: &mut ChildStdin, msg: &Value) {
+    let line = serde_json::to_string(msg).expect("serialize JSON-RPC message");
+    writeln!(stdin, "{line}").expect("write JSON-RPC line");
+    stdin.flush().expect("flush JSON-RPC stdin");
+}
+
+fn send_and_recv(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    msg: &Value,
+) -> Value {
+    send_line(stdin, msg);
+    let mut line = String::new();
+    let bytes = stdout.read_line(&mut line).expect("read JSON-RPC response");
+    assert!(bytes > 0, "unexpected EOF waiting for response to {msg}");
+    serde_json::from_str(line.trim()).unwrap_or_else(|e| {
+        panic!("invalid JSON-RPC response '{line}': {e}");
+    })
+}
+
+#[test]
+fn doctor_json_reports_all_ten_backends_with_capabilities() {
+    let out = Command::new(freemux_bin())
+        .args(["doctor", "--json", "--no-quota"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux doctor");
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("parse doctor JSON");
+    let backends = json["backends"].as_array().expect("backends array");
+    assert_eq!(backends.len(), 10);
+
+    let opencode = backends
+        .iter()
+        .find(|b| b["backend"] == "opencode")
+        .expect("opencode backend entry");
+    assert_eq!(opencode["capabilities"]["questions"], true);
+    assert_eq!(opencode["capabilities"]["session_resume"], true);
+    assert_eq!(opencode["capabilities"]["file_attach"], "native");
+
+    let codex = backends
+        .iter()
+        .find(|b| b["backend"] == "codex")
+        .expect("codex backend entry");
+    assert_eq!(codex["capabilities"]["session_resume"], false);
+    assert_eq!(codex["capabilities"]["file_attach"], "images_native");
+    assert_eq!(codex["capabilities"]["raw_session_attach"], true);
+}
+
+#[test]
+fn list_and_chain_list_load_custom_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = write_config(
+        tmp.path(),
+        r#"
+[quota]
+enabled = false
+
+[agents.reviewer]
+backend = "opencode"
+permission = "read-only"
+description = "Read-only code review"
+
+[pipelines.audit]
+description = "Two-step audit"
+
+[[pipelines.audit.steps]]
+backend = "deepseek"
+
+[[pipelines.audit.steps]]
+backend = "opencode"
+"#,
+    );
+
+    let list_out = Command::new(freemux_bin())
+        .args(["list", "--config"])
+        .arg(&cfg)
+        .arg("--json")
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux list");
+    assert!(
+        list_out.status.success(),
+        "freemux list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("parse list JSON");
+    assert_eq!(list_json["agents"]["reviewer"]["backend"], "opencode");
+    assert_eq!(list_json["agents"]["reviewer"]["permission"], "read-only");
+
+    let chain_out = Command::new(freemux_bin())
+        .args(["chain", "--config"])
+        .arg(&cfg)
+        .args(["--list", "--json"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .output()
+        .expect("run freemux chain --list");
+    assert!(
+        chain_out.status.success(),
+        "freemux chain --list failed: {}",
+        String::from_utf8_lossy(&chain_out.stderr)
+    );
+    let chain_json: Value =
+        serde_json::from_slice(&chain_out.stdout).expect("parse chain --list JSON");
+    let steps = chain_json["pipelines"]["audit"]["steps"]
+        .as_array()
+        .expect("audit pipeline steps");
+    assert_eq!(steps.len(), 2);
+}
+
+#[test]
+fn mcp_serve_stdio_handles_protocol_guardrails_and_background_jobs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\necho {\"type\":\"text\",\"sessionID\":\"mcp-sess-1\",\"part\":{\"text\":\"mcp-bg-ok\"}}\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"mcp-sess-1\",\"part\":{\"text\":\"mcp-bg-ok\"}}'\n",
+    );
+
+    let cfg = write_config(
+        tmp.path(),
+        r#"
+[quota]
+enabled = false
+
+[mcp]
+max_permission = "safe-edit"
+allow_verify = false
+
+[agents.helper]
+backend = "opencode"
+"#,
+    );
+
+    let mut child = Command::new(freemux_bin())
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux serve");
+
+    let mut stdin = child.stdin.take().expect("take child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("take child stdout"));
+
+    let init = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "freemux");
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    let ping = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert_eq!(ping["result"], json!({}));
+
+    let tools_list = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    );
+    let tools = tools_list["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(tools.len(), 9);
+    let list_backends_tool = tools
+        .iter()
+        .find(|t| t["name"] == "list_backends")
+        .expect("list_backends tool");
+    assert!(
+        list_backends_tool["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("capabilities")
+    );
+
+    let backends_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_backends", "arguments": {} }
+        }),
+    );
+    assert_eq!(backends_resp["result"]["isError"], false);
+    let backend_items = backends_resp["result"]["structuredContent"]["backends"]
+        .as_array()
+        .expect("structuredContent.backends");
+    assert_eq!(backend_items.len(), 10);
+    let opencode = backend_items
+        .iter()
+        .find(|b| b["backend"] == "opencode")
+        .expect("opencode in list_backends");
+    assert_eq!(opencode["available"], true);
+    assert_eq!(opencode["capabilities"]["questions"], true);
+
+    let agents_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "list_agents", "arguments": {} }
+        }),
+    );
+    assert_eq!(agents_resp["result"]["isError"], false);
+    let agents_arr = agents_resp["result"]["structuredContent"]["agents"]
+        .as_array()
+        .expect("structuredContent.agents");
+    assert!(agents_arr.iter().any(|a| a["name"] == "helper"));
+
+    let work_str = work_dir.to_string_lossy().into_owned();
+    let yolo_err = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": work_str,
+                    "permission": "yolo"
+                }
+            }
+        }),
+    );
+    assert_eq!(yolo_err["result"]["isError"], true);
+    assert!(
+        yolo_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_permission")
+    );
+
+    let verify_err = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": work_dir.to_string_lossy(),
+                    "worktree": true,
+                    "verify": "echo hi"
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_err["result"]["isError"], true);
+    assert!(
+        verify_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("allow_verify")
+    );
+
+    let bg_start = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": work_dir.to_string_lossy(),
+                    "background": true
+                }
+            }
+        }),
+    );
+    assert_eq!(bg_start["result"]["isError"], false);
+    let job_id = bg_start["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let bg_done = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "job_result",
+                "arguments": {
+                    "job_id": job_id,
+                    "wait_sec": 15
+                }
+            }
+        }),
+    );
+    assert_eq!(bg_done["result"]["isError"], false);
+    assert_eq!(bg_done["result"]["structuredContent"]["status"], "success");
+    assert_eq!(
+        bg_done["result"]["structuredContent"]["result"],
+        "mcp-bg-ok"
+    );
+    assert_eq!(bg_done["result"]["_meta"]["job"]["job_id"], job_id);
+
+    drop(stdin);
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "freemux serve exited with {status:?}");
+}
+
+#[test]
+fn cli_run_worktree_with_dirty_baseline_and_verify() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    git_ok(&repo, &["init"]);
+    git_ok(&repo, &["config", "user.name", "Test User"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(repo.join("base.txt"), "committed-line\n").expect("write base.txt");
+    git_ok(&repo, &["add", "base.txt"]);
+    git_ok(&repo, &["commit", "-m", "init"]);
+
+    // Uncommitted local changes that the worker should see, without polluting the worker diff.
+    std::fs::write(
+        repo.join("base.txt"),
+        "committed-line\nuncommitted-local-line\n",
+    )
+    .expect("dirty base.txt");
+    std::fs::write(repo.join("local_notes.txt"), "local-untracked\n").expect("dirty untracked");
+
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\n>> base.txt echo worker-line\n> worker.txt echo created-by-worker\necho {\"type\":\"text\",\"sessionID\":\"wt-sess-1\",\"part\":{\"text\":\"worker-done\"}}\n",
+        "#!/bin/sh\nprintf 'worker-line\\n' >> base.txt\nprintf 'created-by-worker\\n' > worker.txt\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"wt-sess-1\",\"part\":{\"text\":\"worker-done\"}}'\n",
+    );
+
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+
+    let out = Command::new(freemux_bin())
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .args([
+            "--backend",
+            "opencode",
+            "--permission",
+            "safe-edit",
+            "--cwd",
+        ])
+        .arg(&repo)
+        .args([
+            "--worktree",
+            "--verify",
+            "echo verify-ok",
+            "--json",
+            "apply edit",
+        ])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .output()
+        .expect("run freemux worktree");
+
+    assert!(
+        out.status.success(),
+        "freemux run failed (code {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("parse worktree run JSON");
+    assert_eq!(json["status"], "success");
+    assert_eq!(json["result"], "worker-done");
+    assert_eq!(json["session_id"], "wt-sess-1");
+    assert_eq!(json["worktree"]["includes_uncommitted"], true);
+    assert_eq!(json["worktree"]["verify"]["passed"], true);
+    assert!(
+        json["worktree"]["verify"]["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("verify-ok")
+    );
+
+    let diff = json["worktree"]["diff"].as_str().expect("worktree diff");
+    assert!(
+        diff.contains("+worker-line"),
+        "missing worker edit in diff:\n{diff}"
+    );
+    assert!(
+        diff.contains("worker.txt"),
+        "missing worker.txt in diff:\n{diff}"
+    );
+    assert!(
+        !diff.contains("+uncommitted-local-line"),
+        "pre-existing uncommitted edit leaked into worker diff:\n{diff}"
+    );
+    assert!(
+        !diff.contains("+local-untracked"),
+        "pre-existing untracked file leaked into worker diff:\n{diff}"
+    );
+
+    let main_base = std::fs::read_to_string(repo.join("base.txt")).expect("read main base.txt");
+    assert_eq!(
+        main_base.replace("\r\n", "\n"),
+        "committed-line\nuncommitted-local-line\n"
+    );
+    assert!(!repo.join("worker.txt").exists());
+
+    if let Some(wt_path) = json["worktree"]["worktree_path"].as_str() {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", wt_path])
+            .output();
+        let _ = std::fs::remove_dir_all(wt_path);
+    }
+}
+
+#[test]
+fn cli_run_fallback_chain_recovers_from_primary_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\n>&2 echo 429 Too Many Requests\nexit /b 1\n",
+        "#!/bin/sh\necho '429 Too Many Requests' >&2\nexit 1\n",
+    );
+    write_mock_cli(
+        &mock_dir,
+        "kilo",
+        "@echo off\necho {\"type\":\"text\",\"sessionID\":\"kilo-sess-1\",\"part\":{\"text\":\"fallback-ok\"}}\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"kilo-sess-1\",\"part\":{\"text\":\"fallback-ok\"}}'\n",
+    );
+
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+
+    let out = Command::new(freemux_bin())
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .args(["--backend", "opencode", "--fallback", "kilo", "--cwd"])
+        .arg(&work_dir)
+        .args(["--json", "say hi"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .output()
+        .expect("run freemux fallback");
+
+    assert!(
+        out.status.success(),
+        "freemux run --fallback failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("parse fallback run JSON");
+    assert_eq!(json["status"], "success");
+    assert_eq!(json["backend"], "kilo");
+    assert_eq!(json["fallback_from"], "opencode");
+    assert_eq!(json["attempted_backends"], json!(["opencode", "kilo"]));
+    assert_eq!(json["result"], "fallback-ok");
+}
+
+#[test]
+fn cli_chain_and_parallel_execute_mock_backends_end_to_end() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    write_mock_cli(
+        &mock_dir,
+        "dsh",
+        "@echo off\necho {\"type\":\"final\",\"sessionId\":\"dsh-sess-1\",\"text\":\"deepseek-step-output\"}\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"final\",\"sessionId\":\"dsh-sess-1\",\"text\":\"deepseek-step-output\"}'\n",
+    );
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\necho {\"type\":\"text\",\"sessionID\":\"oc-sess-2\",\"part\":{\"text\":\"opencode-step-output\"}}\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"oc-sess-2\",\"part\":{\"text\":\"opencode-step-output\"}}'\n",
+    );
+
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+    let path_env = path_with_mock(&mock_dir);
+
+    let chain_out = Command::new(freemux_bin())
+        .args(["chain", "--config"])
+        .arg(&cfg)
+        .args(["--steps", "deepseek->opencode", "--cwd"])
+        .arg(&work_dir)
+        .args(["--json", "audit"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", &path_env)
+        .output()
+        .expect("run freemux chain");
+    assert!(
+        chain_out.status.success(),
+        "freemux chain failed: {}",
+        String::from_utf8_lossy(&chain_out.stderr)
+    );
+    let chain_json: Value = serde_json::from_slice(&chain_out.stdout).expect("parse chain JSON");
+    assert_eq!(chain_json["status"], "success");
+    assert_eq!(chain_json["final_output"], "opencode-step-output");
+    let steps = chain_json["steps"].as_array().expect("chain steps");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["backend"], "deepseek");
+    assert_eq!(steps[0]["result"], "deepseek-step-output");
+    assert_eq!(steps[1]["backend"], "opencode");
+    assert_eq!(steps[1]["result"], "opencode-step-output");
+
+    let parallel_out = Command::new(freemux_bin())
+        .args(["parallel", "--config"])
+        .arg(&cfg)
+        .args(["-b", "deepseek,opencode", "--cwd"])
+        .arg(&work_dir)
+        .args(["--json", "review"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", &path_env)
+        .output()
+        .expect("run freemux parallel");
+    assert!(
+        parallel_out.status.success(),
+        "freemux parallel failed: {}",
+        String::from_utf8_lossy(&parallel_out.stderr)
+    );
+    let par_json: Value =
+        serde_json::from_slice(&parallel_out.stdout).expect("parse parallel JSON");
+    assert_eq!(par_json["status"], "success");
+    assert_eq!(par_json["succeeded"], 2);
+    assert_eq!(par_json["failed"], 0);
+    let results = par_json["results"].as_array().expect("parallel results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["run"]["backend"], "deepseek");
+    assert_eq!(results[0]["run"]["result"], "deepseek-step-output");
+    assert_eq!(results[1]["run"]["backend"], "opencode");
+    assert_eq!(results[1]["run"]["result"], "opencode-step-output");
+}

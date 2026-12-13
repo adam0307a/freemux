@@ -29,8 +29,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run Clippy (headless)
         run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
-      - name: Run unit tests
+      - name: Run tests (default features)
         run: cargo test --locked
+      - name: Run tests (headless)
+        run: cargo test --no-default-features --locked
       - name: Check release build (default TUI + MCP + CLI)
         run: cargo check --release --locked
       - name: Check headless build (no-default-features)
