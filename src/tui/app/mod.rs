@@ -476,7 +476,7 @@ pub struct ActiveRun {
 #[derive(Debug)]
 pub enum RunEvent {
     Output(ProcessEvent),
-    Finished(Result<RunResult, String>),
+    Finished(Box<Result<RunResult, String>>),
     /// Background `Ctrl+G` session scan finished; `load_id` drops results of superseded scans.
     /// One source of a `Ctrl+G` scan has been read.
     SessionsFound {

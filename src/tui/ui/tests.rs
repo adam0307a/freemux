@@ -329,7 +329,7 @@ fn finished_run_renders_result_and_history() {
         attempted_backends: Vec::new(),
         worktree: None,
     };
-    app.handle_run_event(RunEvent::Finished(Ok(result)));
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));
 
     app.tab = Tab::Run;
     let text = render(&mut app, 120, 40);

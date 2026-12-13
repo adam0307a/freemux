@@ -643,6 +643,7 @@ mod tests {
                 diff: "+fixed".to_string(),
                 truncated: false,
                 includes_uncommitted: false,
+                base_commit: String::new(),
                 verify: None,
             }),
         }];
@@ -684,6 +685,7 @@ mod tests {
             diff: "+line".to_string(),
             truncated: false,
             includes_uncommitted: false,
+            base_commit: String::new(),
             verify: None,
         };
         let res = PipelineResult {
@@ -804,6 +806,7 @@ mod tests {
                     diff: "+fix_a".to_string(),
                     truncated: false,
                     includes_uncommitted: false,
+                    base_commit: String::new(),
                     verify: None,
                 }),
             },

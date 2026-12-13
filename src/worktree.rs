@@ -35,6 +35,8 @@ pub struct WorktreeHandle {
     pub relative_subdir: PathBuf,
     /// True when uncommitted workspace changes were snapshotted as the worktree's baseline commit.
     pub dirty_snapshot: bool,
+    /// Commit SHA representing the worktree's starting baseline (after any dirty snapshot commit).
+    pub base_commit: String,
 }
 
 /// Extracted diff summary & unified patch from an isolated worktree run.
@@ -51,6 +53,9 @@ pub struct WorktreeDiff {
     /// True when the worktree started from a snapshot of uncommitted local changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub includes_uncommitted: bool,
+    /// Baseline commit SHA used when computing the diff (set on newly created worktrees).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// Outcome of the optional `verify` command run inside the worktree after the worker finished.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyResult>,
@@ -124,11 +129,26 @@ pub fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         }
     };
 
+    let base_commit = match git_stdout(&worktree_dir, &["rev-parse", "HEAD"]) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(err) => {
+            let _ = remove_worktree(&repo_root, &worktree_dir);
+            return Err(err);
+        }
+    };
+    if let Ok(git_dir) = worktree_git_dir(&worktree_dir) {
+        let _ = std::fs::write(
+            git_dir.join("freemux-base-commit"),
+            format!("{base_commit}\n"),
+        );
+    }
+
     Ok(WorktreeHandle {
         repo_root,
         worktree_dir,
         relative_subdir,
         dirty_snapshot,
+        base_commit,
     })
 }
 
@@ -234,21 +254,27 @@ fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Result<boo
     Ok(true)
 }
 
-/// Inspect changes made inside `handle.worktree_dir` compared to `HEAD`.
+/// Inspect changes made inside `handle.worktree_dir` compared to its baseline commit.
 /// Returns `Ok(None)` when the subagent made no file modifications or additions.
 pub fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<WorktreeDiff>> {
     // Stage intent-to-add (`-N`) for untracked files (respecting `.gitignore`) so
-    // `git diff HEAD` captures newly created files alongside modifications.
+    // `git diff <base>` captures newly created files alongside modifications.
     let _ = run_git(&handle.worktree_dir, &["add", "-N", "--all"]);
 
-    let raw_diff = git_stdout(&handle.worktree_dir, &["diff", "--binary", "HEAD"])?;
+    let base = if handle.base_commit.is_empty() {
+        "HEAD"
+    } else {
+        handle.base_commit.as_str()
+    };
+
+    let raw_diff = git_stdout(&handle.worktree_dir, &["diff", "--binary", base])?;
     if raw_diff.trim().is_empty() {
         return Ok(None);
     }
 
-    let stat = git_stdout(&handle.worktree_dir, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+    let stat = git_stdout(&handle.worktree_dir, &["diff", "--stat", base]).unwrap_or_default();
     let numstat =
-        git_stdout(&handle.worktree_dir, &["diff", "--numstat", "HEAD"]).unwrap_or_default();
+        git_stdout(&handle.worktree_dir, &["diff", "--numstat", base]).unwrap_or_default();
     let (files_changed, insertions, deletions) = parse_numstat(&numstat);
 
     let (diff, truncated) = if raw_diff.len() > MAX_DIFF_BYTES {
@@ -279,6 +305,7 @@ pub fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<WorktreeD
         diff,
         truncated,
         includes_uncommitted: handle.dirty_snapshot,
+        base_commit: handle.base_commit.clone(),
         verify: None,
     }))
 }
@@ -368,15 +395,16 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub fn apply_worktree_changes(repo_root: &Path, worktree_path: &Path) -> Result<String> {
     let _ = run_git(worktree_path, &["add", "-N", "--all"]);
-    let patch = git_stdout(worktree_path, &["diff", "--binary", "HEAD"])?;
+    let base = read_worktree_base_commit(worktree_path);
+    let patch = git_stdout(worktree_path, &["diff", "--binary", &base])?;
     if patch.trim().is_empty() {
         let _ = remove_worktree(repo_root, worktree_path);
         return Ok("No changes to apply.".to_string());
     }
 
-    let stat = git_stdout(worktree_path, &["diff", "--stat", "HEAD"]).unwrap_or_default();
+    let stat = git_stdout(worktree_path, &["diff", "--stat", &base]).unwrap_or_default();
     let (files, ins, del) = parse_numstat(
-        &git_stdout(worktree_path, &["diff", "--numstat", "HEAD"]).unwrap_or_default(),
+        &git_stdout(worktree_path, &["diff", "--numstat", &base]).unwrap_or_default(),
     );
 
     let patch_file = std::env::temp_dir().join(format!("freemux-patch-{}.diff", Uuid::new_v4()));
@@ -417,6 +445,31 @@ pub fn remove_worktree(repo_root: &Path, worktree_path: &Path) -> Result<()> {
     }
     let _ = run_git(repo_root, &["worktree", "prune"]);
     res
+}
+
+fn worktree_git_dir(worktree_path: &Path) -> Result<PathBuf> {
+    let raw = git_stdout(worktree_path, &["rev-parse", "--git-dir"])?;
+    let p = PathBuf::from(raw.trim());
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        worktree_path.join(p)
+    })
+}
+
+fn read_worktree_base_commit(worktree_path: &Path) -> String {
+    let Ok(git_dir) = worktree_git_dir(worktree_path) else {
+        return "HEAD".to_string();
+    };
+    let Ok(raw) = std::fs::read_to_string(git_dir.join("freemux-base-commit")) else {
+        return "HEAD".to_string();
+    };
+    let trimmed = raw.trim();
+    if (7..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed.to_string()
+    } else {
+        "HEAD".to_string()
+    }
 }
 
 fn parse_numstat(numstat: &str) -> (usize, usize, usize) {
@@ -722,6 +775,77 @@ mod tests {
                 .unwrap()
                 .replace("\r\n", "\n"),
             "main-conflict\n"
+        );
+    }
+
+    #[test]
+    fn worktree_captures_and_applies_changes_even_when_worker_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@freemux.dev"]).unwrap();
+        run_git(repo, &["config", "user.name", "freemux-test"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "a-v1\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b-v1\n").unwrap();
+        run_git(repo, &["add", "a.txt", "b.txt"]).unwrap();
+        run_git(repo, &["commit", "-m", "init"]).unwrap();
+
+        let handle = create_worktree(repo).unwrap();
+        assert!(!handle.base_commit.is_empty());
+
+        // Worker edits a.txt and commits it inside the worktree, then edits b.txt uncommitted
+        // and creates untracked c.txt.
+        std::fs::write(handle.worktree_dir.join("a.txt"), "a-v2-committed\n").unwrap();
+        run_git(&handle.worktree_dir, &["add", "a.txt"]).unwrap();
+        run_git(
+            &handle.worktree_dir,
+            &[
+                "-c",
+                "user.name=worker",
+                "-c",
+                "user.email=worker@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-m",
+                "worker commit",
+            ],
+        )
+        .unwrap();
+        std::fs::write(handle.worktree_dir.join("b.txt"), "b-v2-uncommitted\n").unwrap();
+        std::fs::write(handle.worktree_dir.join("c.txt"), "c-new\n").unwrap();
+
+        let diff = collect_worktree_diff(&handle)
+            .unwrap()
+            .expect("committed + uncommitted worker edits must both be captured");
+        assert!(!diff.base_commit.is_empty());
+        assert_eq!(diff.files_changed, 3);
+        assert!(diff.diff.contains("+a-v2-committed"), "{}", diff.diff);
+        assert!(diff.diff.contains("+b-v2-uncommitted"), "{}", diff.diff);
+        assert!(diff.diff.contains("+c-new"), "{}", diff.diff);
+
+        let msg = apply_worktree_changes(&handle.repo_root, &handle.worktree_dir).unwrap();
+        assert!(msg.contains("3 file(s)"));
+        assert!(!handle.worktree_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "a-v2-committed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "b-v2-uncommitted\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("c.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "c-new\n"
         );
     }
 }

@@ -114,7 +114,7 @@ impl App {
                     .await
                     .map(|p| p.to_run_result())
                     .map_err(|e| format!("{e:#}"));
-                let _ = done_tx.send(RunEvent::Finished(result));
+                let _ = done_tx.send(RunEvent::Finished(Box::new(result)));
             });
 
             self.begin_active_run(
@@ -192,7 +192,7 @@ impl App {
         let done_tx = self.run_tx.clone();
         tokio::spawn(async move {
             let result = execute_backend(req).await.map_err(|e| format!("{e:#}"));
-            let _ = done_tx.send(RunEvent::Finished(result));
+            let _ = done_tx.send(RunEvent::Finished(Box::new(result)));
         });
 
         self.begin_active_run(
@@ -275,7 +275,7 @@ impl App {
         match event {
             RunEvent::Output(ProcessEvent::Stdout(chunk)) => self.ingest_stdout(&chunk),
             RunEvent::Output(ProcessEvent::Stderr(chunk)) => self.ingest_stderr(&chunk),
-            RunEvent::Finished(result) => self.finish_run(result),
+            RunEvent::Finished(result) => self.finish_run(*result),
             RunEvent::QuotaUpdated(backend, status) => self.apply_quota(backend, status),
             RunEvent::Question(ask) => self.enqueue_question(ask),
             RunEvent::SessionsFound { load_id, sessions } => {

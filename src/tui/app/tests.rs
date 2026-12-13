@@ -697,7 +697,7 @@ fn finishing_run_drops_open_question() {
     active_run(&mut app);
     let (q, mut rx) = ask(&[&["a"]]);
     app.handle_run_event(RunEvent::Question(q));
-    app.handle_run_event(RunEvent::Finished(Err("boom".into())));
+    app.handle_run_event(RunEvent::Finished(Box::new(Err("boom".into()))));
     assert!(app.question.is_none());
     assert!(rx.try_recv().is_err());
 }
@@ -726,7 +726,7 @@ fn finished_run_is_recorded_in_history() {
         attempted_backends: Vec::new(),
         worktree: None,
     };
-    app.handle_run_event(RunEvent::Finished(Ok(result)));
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));
 
     assert!(app.active.is_none());
     assert_eq!(app.history.len(), 1);
@@ -762,7 +762,7 @@ fn cancelled_run_overrides_status() {
         attempted_backends: Vec::new(),
         worktree: None,
     };
-    app.handle_run_event(RunEvent::Finished(Ok(result)));
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));
     assert_eq!(app.history[0].status, "cancelled");
 }
 
