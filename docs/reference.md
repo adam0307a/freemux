@@ -126,7 +126,8 @@ isolate_state = true
 max_permission = "safe-edit" # ceiling enforced on incoming MCP calls: read-only | safe-edit | yolo
 allow_verify = false # true lets MCP callers supply custom `verify` shell commands (default false)
 block_sensitive_files = true # canonicalized guardrail against .env, private keys, and credential files
-# allowed_roots = ["/path/to/projects"] # optional cwd + file root allowlist
+# allowed_roots = ["~/projects"] # optional cwd + file canonical root allowlist (supports ~)
+# allowed_backends = ["opencode", "codex"] # optional backend allowlist for MCP calls and fallbacks
 # require_worktree = false # true requires worktree: true for safe-edit / yolo MCP calls
 
 [quota]

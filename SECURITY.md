@@ -28,8 +28,9 @@ Include reproduction steps, the affected version/commit, and impact if known.
 - **MCP caller limits (`freemux serve`):** Host agents calling `run_agent`, `run_chain`, or `run_parallel` over MCP are capped by `[mcp]` in your trusted config:
   - `max_permission = "safe-edit"` by default (rejects `yolo`, and also rejects `safe-edit` on shell-capable backends like `cline` / `deepseek` unless raised to `"yolo"`). Local CLI and TUI runs remain unrestricted.
   - `allow_verify = false` by default (rejects caller-supplied `verify` shell commands unless set to `true`; configured `[defaults] verify` and trusted named pipeline `verify` commands remain active and their output is scrubbed with `redact_secrets`).
-  - `block_sensitive_files = true` by default; best-effort attachment guardrail that canonicalizes paths (resolving symlinks and relative `..` / `.` segments and stripping Windows ADS suffixes) and blocks `.env`, `*.pem`, `*.key`, `~/.ssh/*`, `~/.aws/*`, `~/.kube/config`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.gnupg/*`, `.claude.json`, `.git/config`, `providers.json`, `terraform.tfstate`, etc. (allows templates such as `.env.example` and source files). It does **not** confine an unrestricted backend's shell/filesystem tools.
-  - `allowed_roots = [...]` (optional): restricts MCP `cwd` and canonicalized attached `files` to approved workspace directories.
+  - `block_sensitive_files = true` by default; best-effort attachment guardrail that expands leading `~`, resolves symlinks and non-existent parent traversals fail-closed when `allowed_roots` is configured, strips Windows ADS suffixes, and blocks `.env`, `*.pem`, `*.key`, `~/.ssh/*`, `~/.aws/*`, `~/.config/gcloud` (`application_default_credentials.json`, `credentials.db`), `~/.kube/config`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.gnupg/*`, `.claude.json`, `.git/config`, `providers.json`, `terraform.tfstate`, etc. (allows templates such as `.env.example` and source files). It does **not** confine an unrestricted backend's shell/filesystem tools.
+  - `allowed_roots = [...]` (optional; supports leading `~` expansion): restricts MCP `cwd` and canonicalized attached `files` (and uncreated paths resolved against their nearest existing ancestor) to approved workspace directories.
+  - `allowed_backends = [...]` (optional): restricts MCP calls (`run_agent`, `run_chain`, `run_parallel`, and fallbacks) to approved backends.
   - `require_worktree = true` (optional): requires `worktree: true` for any non-read-only MCP call (`safe-edit` / `yolo`).
 - **Fail-closed installer verification:** `scripts/install.ps1` and `scripts/install.sh` download `SHA256SUMS.txt` from the release and abort immediately if checksums cannot be downloaded, matched, or verified.
 
@@ -51,17 +52,23 @@ Enforcement depends on the underlying CLI backend's own permission engine (only 
 | `kiro` | `--trust-tools=fs_read,grep,glob` | `--trust-tools=fs_read,grep,glob,fs_write` | `--trust-all-tools` | No |
 | `agy` | `--mode plan` | `--mode accept-edits` | `--dangerously-skip-permissions` | No |
 
+### Untrusted Repositories & External CLI Loaders
+
+- Permission modes (`read-only` / `safe-edit`) regulate **LLM tool calls** inside each CLI, not operating-system namespaces. When you run a worker CLI inside a cloned untrusted repository, the underlying CLI may still load repository-local extensions or config files on startup (for example `.opencode/plugins/` or `opencode.json` in OpenCode, or `.claude/settings.json` / `.mcp.json` in Claude Code). Inspect unfamiliar repositories or run inside a container/VM when reviewing untrusted code; for OpenCode, setting `OPENCODE_DISABLE_PROJECT_CONFIG=true` instructs OpenCode to skip repository-local configs and plugins while keeping user-global settings.
+- **Windows `.cmd` fallback shims:** Shims that cannot be unwrapped to a Node entrypoint or `.exe` are invoked directly via Rust's stdlib command quoting (`WindowsCmdFallback`) with multi-line arguments rejected (preventing `cmd.exe /C` metacharacter injection), though Windows batch `%VAR%` expansion and `%*` argument re-parsing remain an OS batch-interpreter limitation.
+
 ---
 
 ## Secret Redaction Scope & Limits
 
-Before `freemux` shares IDE session snapshots (`Ctrl+G`, `freemux attach`), `[MUX]` thread history, or project memory notes (`CLAUDE.md`, `.freemux/memory.md`) with another model, `src/sessions/redact.rs` replaces known secret patterns with `[REDACTED]`.
+Before `freemux` shares IDE session snapshots (`Ctrl+G`, `freemux attach`), `[MUX]` thread history, project memory notes (`CLAUDE.md`, `.freemux/memory.md`), or worktree diff/verify previews (`WorktreeDiff.diff`, `WorktreeDiff.stat`, `VerifyResult.output_tail`) with another model or MCP host, `src/sessions/redact.rs` replaces known secret patterns with `[REDACTED]` before truncating tails (`apply_worktree_changes` continues reading unredacted local edits directly from git in the worktree so approved local patches apply intact).
 
 **What is redacted:**
 - Known API key prefixes (`sk-` including OpenAI/Anthropic/OpenRouter, `gho_`/`ghp_`/`ghs_`/`ghu_`/`ghr_`/`github_pat_`, `AIza`, `xoxb-`/`xoxp-`, `glpat-`, `sk_live_`/`sk_test_`/`rk_live_`/`rk_test_`/`whsec_`, `npm_`, `hf_`, `AKIA`/`ASIA`)
 - Three-segment JWTs (`eyJ<header>.<payload>.<signature>`)
-- `Bearer <token>` authorization values (20+ chars)
-- Labeled secrets in `.env`, `key=value`, YAML, or JSON (`password`, `passwd`, `passphrase`, `db_pass`, `secret`, `api_key`, `private_key`, `client_secret`, `aws_secret_access_key`, `AWS_SECRET_*`, and uppercase `*_TOKEN` / `TOKEN` assignments)
+- `Authorization: Bearer <token>` (20+ chars) and `Authorization: Basic <base64>` (12+ chars) header values
+- Labeled secrets in `.env`, `key=value`, YAML (including lowercase keys/values), or JSON (`password`, `passwd`, `passphrase`, `pwd`, `PGPASSWORD`, `MYSQL_PWD`, `db_pass`, `secret`, `api_key`, `private_key`, `client_secret`, `aws_secret_access_key`, `AWS_SECRET_*`, `*_token`, and uppercase `TOKEN` assignments)
+- Query-string secret parameters in URLs (`token`, `access_token`, `api_key`, `X-Amz-Signature`, `password`, etc.) and Slack/Discord/Zapier webhook URL tails
 - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
 - Passwords embedded in connection URLs (`scheme://user:password@host`)
 
