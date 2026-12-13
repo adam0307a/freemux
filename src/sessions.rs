@@ -18,8 +18,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 mod cli;
+mod redact;
 
 use crate::config::home_dir;
+pub use redact::redact_secrets;
 
 /// Manager IDEs and agent CLIs whose local session logs `freemux` can attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -920,7 +922,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                                 let args = c
                                     .get("args")
                                     .or_else(|| c.get("arguments"))
-                                    .map(|a| truncate_chars(&a.to_string(), input_cap))
+                                    .map(|a| redact_then_cut(&a.to_string(), input_cap))
                                     .unwrap_or_default();
                                 if args.is_empty() {
                                     Some(format!("- `{name}`"))
@@ -943,7 +945,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                         if !trimmed.is_empty() {
                             out.push(Turn {
                                 role: "Tool Output",
-                                text: truncate_chars(trimmed, output_cap),
+                                text: redact_then_cut(trimmed, output_cap),
                             });
                         }
                     }
@@ -969,7 +971,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                             let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let input = item
                                 .get("input")
-                                .map(|i| truncate_chars(&i.to_string(), input_cap))
+                                .map(|i| redact_then_cut(&i.to_string(), input_cap))
                                 .unwrap_or_default();
                             out.push(Turn {
                                 role: "Tool",
@@ -985,7 +987,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                             if !trimmed.is_empty() {
                                 out.push(Turn {
                                     role: "Tool Output",
-                                    text: truncate_chars(trimmed, output_cap),
+                                    text: redact_then_cut(trimmed, output_cap),
                                 });
                             }
                         }
@@ -1009,7 +1011,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                             .get("arguments")
                             .or_else(|| payload.get("input"))
                             .and_then(Value::as_str)
-                            .map(|s| truncate_chars(s, input_cap))
+                            .map(|s| redact_then_cut(s, input_cap))
                             .unwrap_or_default();
                         out.push(Turn {
                             role: "Tool",
@@ -1022,7 +1024,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                             if !trimmed.is_empty() {
                                 out.push(Turn {
                                     role: "Tool Output",
-                                    text: truncate_chars(trimmed, output_cap),
+                                    text: redact_then_cut(trimmed, output_cap),
                                 });
                             }
                         }
@@ -1339,52 +1341,10 @@ fn format_turns_markdown(
     header
 }
 
-/// Deterministically redact common API keys and bearer tokens before passing context to external models.
-pub fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 9] = [
-        "sk-or-v1-",
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "gho_",
-        "ghp_",
-        "github_pat_",
-        "AIza",
-        "xoxb-",
-    ];
-
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        let mut matched: Option<(usize, usize)> = None;
-        for prefix in PREFIXES {
-            if let Some(idx) = rest.find(prefix) {
-                let after = &rest[idx + prefix.len()..];
-                let token_len = after
-                    .bytes()
-                    .take_while(|b| {
-                        b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.')
-                    })
-                    .count();
-                // Avoid redacting tiny false-positives like `sk-1`
-                if token_len >= 12 {
-                    let end = idx + prefix.len() + token_len;
-                    if matched.is_none_or(|(best_idx, _)| idx < best_idx) {
-                        matched = Some((idx, end));
-                    }
-                }
-            }
-        }
-        if let Some((start, end)) = matched {
-            out.push_str(&rest[..start]);
-            out.push_str("[REDACTED]");
-            rest = &rest[end..];
-        } else {
-            out.push_str(rest);
-            break;
-        }
-    }
-    out
+/// [`truncate_chars`] for text that has not been scrubbed yet. Cutting first would leave half a
+/// secret that no longer matches: a URL password without its `@`, a key too short to count.
+fn redact_then_cut(s: &str, max_chars: usize) -> String {
+    truncate_chars(&redact_secrets(s), max_chars)
 }
 
 fn single_line_preview(s: &str, max_chars: usize) -> String {
@@ -1731,6 +1691,24 @@ hello from copilot"), "{md}");
         let s = "or=sk-or-v1-aaaaaaaaaaaaaaaaaaaa gh=gho_bbbbbbbbbbbbbbbbbbbb g=AIzaSyCCCCCCCCCCCCCCCC";
         let r = redact_secrets(s);
         assert_eq!(r, "or=[REDACTED] gh=[REDACTED] g=[REDACTED]");
+    }
+
+    #[test]
+    fn tool_text_is_redacted_before_it_is_cut() {
+        // Both passwords straddle their entry cap, which would take away the `@` that marks them.
+        let pad = "x".repeat(200);
+        let long_pad = "y".repeat(860);
+        let url = "postgres://admin:Zq9vLm2Rt7Kp4Wx8Nc3Bd6Fh1Js5@db.internal/app";
+        let raw = serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","name":"Bash","input":{"command": format!("{pad} {url}")}},
+            {"type":"tool_result","content": format!("{long_pad} {url}")},
+        ]}})
+        .to_string();
+        let turns = parse_turns_with_mode(IdeKind::Claude, &raw, ContextMode::FullTrace);
+        assert_eq!(turns.len(), 2);
+        for turn in turns {
+            assert!(!turn.text.contains("Zq9v"), "{}: {}", turn.role, turn.text);
+        }
     }
 
     #[test]

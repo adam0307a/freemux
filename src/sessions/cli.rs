@@ -13,8 +13,8 @@ use ruzstd::decoding::StreamingDecoder;
 use serde_json::Value;
 
 use super::{
-    ContextMode, IdeKind, IdeSession, Turn, file_mtime_unix, redact_secrets, single_line_preview,
-    truncate_chars,
+    ContextMode, IdeKind, IdeSession, Turn, file_mtime_unix, redact_secrets, redact_then_cut,
+    single_line_preview,
 };
 
 /// Base folders the CLIs keep their data under.
@@ -126,8 +126,8 @@ impl Turns {
         let name = name.as_str().unwrap_or("tool");
         let input = match input {
             Value::Null => String::new(),
-            Value::String(s) => truncate_chars(s, cap),
-            other => truncate_chars(&other.to_string(), cap),
+            Value::String(s) => redact_then_cut(s, cap),
+            other => redact_then_cut(&other.to_string(), cap),
         };
         self.push("Tool", format!("`{name}` {input}"));
     }
@@ -138,7 +138,7 @@ impl Turns {
         }
         let text = text_of(content);
         let cap = self.mode.entry_cap(900);
-        self.push("Tool Output", truncate_chars(text.trim(), cap));
+        self.push("Tool Output", redact_then_cut(text.trim(), cap));
     }
 }
 
@@ -1152,6 +1152,29 @@ mod tests {
         assert_eq!(said(&chat), [("User", "explain this"), ("Assistant", "it parses")]);
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&full), ["User", "Assistant", "Tool", "Tool Output"]);
+    }
+
+    #[test]
+    fn worker_cli_tool_text_is_redacted_before_it_is_cut() {
+        let url = "postgres://admin:Zq9vLm2Rt7Kp4Wx8Nc3Bd6Fh1Js5@db.internal/app";
+        let mut out = Turns {
+            mode: ContextMode::FullTrace,
+            list: Vec::new(),
+        };
+        // Both passwords straddle their entry cap, which would take away the `@` that marks them.
+        out.tool(
+            &json!("shell"),
+            &json!(format!("{} {url}", "x".repeat(200))),
+        );
+        out.tool(
+            &json!("shell"),
+            &json!({ "command": format!("{} {url}", "x".repeat(190)) }),
+        );
+        out.output(&json!(format!("{} {url}", "y".repeat(860))));
+        assert_eq!(out.list.len(), 3);
+        for turn in out.list {
+            assert!(!turn.text.contains("Zq9v"), "{}: {}", turn.role, turn.text);
+        }
     }
 
     #[test]
