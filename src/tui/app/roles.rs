@@ -412,6 +412,11 @@ impl App {
                 .and_then(|orig| self.cfg.agents.get(orig))
                 .map(|existing| existing.fallback.clone())
                 .unwrap_or_default(),
+            source_dir: draft
+                .original
+                .as_deref()
+                .and_then(|orig| self.cfg.agents.get(orig))
+                .and_then(|existing| existing.source_dir.clone()),
         };
         Ok((name, role))
     }

@@ -33,6 +33,7 @@ impl RoleTemplate {
             timeout_sec: None,
             isolate_state: None,
             fallback: Vec::new(),
+            source_dir: None,
         }
     }
 }
@@ -399,6 +400,7 @@ pub fn parse_markdown_role(
             timeout_sec,
             isolate_state: None,
             fallback: Vec::new(),
+            source_dir: None,
         },
         source_path: path.to_path_buf(),
         explicit_backend,

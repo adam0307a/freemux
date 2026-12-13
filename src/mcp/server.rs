@@ -1448,6 +1448,7 @@ mod tests {
                 timeout_sec: None,
                 isolate_state: None,
                 fallback: Vec::new(),
+                source_dir: None,
             },
         );
         cfg.pipelines.insert(
