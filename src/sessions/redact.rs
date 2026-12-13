@@ -957,6 +957,27 @@ pub fn is_sensitive_file_path(raw: &str) -> bool {
         return true;
     }
 
+    if file == "gcloud"
+        && parents
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(".config") || p.eq_ignore_ascii_case("roaming"))
+    {
+        return true;
+    }
+
+    if file == "application_default_credentials.json"
+        || (parents.iter().any(|p| p.eq_ignore_ascii_case("gcloud"))
+            && matches!(
+                file.as_str(),
+                "credentials.db"
+                    | "access_tokens.db"
+                    | "application_default_credentials.json"
+                    | "legacy_credentials"
+            ))
+    {
+        return true;
+    }
+
     if matches!(
         file.as_str(),
         ".npmrc"
@@ -1389,6 +1410,9 @@ mod tests {
             ".dev.vars",
             ".npmrc",
             "~/.local/share/opencode/auth.json",
+            "~/.config/gcloud",
+            "~/.config/gcloud/application_default_credentials.json",
+            "~/.config/gcloud/credentials.db",
             "gcp-service-account.json",
             "prod-secrets.yaml",
             "app_credentials.toml",
@@ -1411,6 +1435,7 @@ mod tests {
             "secrets.example.json",
             "credentials.sample.yaml",
             "src/credentials.rs",
+            "src/gcloud/client.rs",
             "tests/secrets_test.py",
             "docs/auth.md",
         ] {

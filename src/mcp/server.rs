@@ -863,15 +863,87 @@ fn validate_mcp_verify(
     Ok(())
 }
 
+fn expand_tilde(raw: &Path) -> PathBuf {
+    let s = raw.to_string_lossy();
+    if s == "~" {
+        return crate::config::home_dir().unwrap_or_else(|| raw.to_path_buf());
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(home) = crate::config::home_dir()
+    {
+        return home.join(rest);
+    }
+    raw.to_path_buf()
+}
+
 fn canonicalize_existing(path: &Path) -> std::result::Result<PathBuf, String> {
     std::fs::canonicalize(path)
         .map(crate::config::strip_verbatim_prefix)
         .map_err(|e| format!("Failed to resolve path '{}': {e}", path.display()))
 }
 
+fn resolve_path_for_policy(path: &Path) -> std::result::Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(crate::config::strip_verbatim_prefix(canon));
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Path '{}' contains a dangling or unresolvable symlink.",
+                path.display()
+            ));
+        }
+        let Some(comp) = cur.components().next_back() else {
+            return Err(format!(
+                "Failed to resolve path '{}': no existing ancestor directory.",
+                path.display()
+            ));
+        };
+        match comp {
+            std::path::Component::Normal(seg) => tail.push(seg.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(format!(
+                    "Path '{}' uses '..' across a non-existent directory.",
+                    path.display()
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "Failed to resolve path '{}': root directory does not exist.",
+                    path.display()
+                ));
+            }
+        }
+        let Some(parent) = cur.parent() else {
+            return Err(format!(
+                "Failed to resolve path '{}': no existing ancestor directory.",
+                path.display()
+            ));
+        };
+        if parent.as_os_str().is_empty() {
+            return Err(format!(
+                "Failed to resolve path '{}': no existing ancestor directory.",
+                path.display()
+            ));
+        }
+        if let Ok(canon) = std::fs::canonicalize(parent) {
+            let mut resolved = crate::config::strip_verbatim_prefix(canon);
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        cur = parent;
+    }
+}
+
 fn is_within_allowed_roots(canon_target: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
-        std::fs::canonicalize(root)
+        let expanded = expand_tilde(root);
+        std::fs::canonicalize(expanded)
             .map(crate::config::strip_verbatim_prefix)
             .is_ok_and(|canon_root| canon_target.starts_with(&canon_root))
     })
@@ -886,6 +958,19 @@ fn validate_mcp_cwd(cfg: &AppConfig, cwd: &Path, context: &str) -> std::result::
         return Err(format!(
             "{context}: working directory '{}' is outside [mcp] allowed_roots in freemux.toml.",
             cwd.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_backend(
+    cfg: &AppConfig,
+    backend: BackendKind,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if !cfg.mcp.allowed_backends.is_empty() && !cfg.mcp.allowed_backends.contains(&backend) {
+        return Err(format!(
+            "{context}: backend '{backend}' is not in [mcp] allowed_backends in freemux.toml."
         ));
     }
     Ok(())
@@ -912,33 +997,44 @@ fn validate_mcp_files(
     context: &str,
 ) -> std::result::Result<(), String> {
     for file in files {
-        if cfg.mcp.block_sensitive_files && crate::sessions::is_sensitive_file_path(file) {
+        let expanded = expand_tilde(Path::new(file));
+        if cfg.mcp.block_sensitive_files
+            && (crate::sessions::is_sensitive_file_path(file)
+                || crate::sessions::is_sensitive_file_path(&expanded.to_string_lossy()))
+        {
             return Err(format!(
                 "{context}: attaching sensitive file '{file}' is blocked by [mcp] block_sensitive_files = true in freemux.toml."
             ));
         }
-        let joined = if Path::new(file).is_absolute() {
-            PathBuf::from(file)
+        let joined = if expanded.is_absolute() {
+            expanded
         } else {
-            cwd.join(file)
+            cwd.join(&expanded)
         };
-        if let Ok(canon) = std::fs::canonicalize(&joined).map(crate::config::strip_verbatim_prefix)
-        {
-            if cfg.mcp.block_sensitive_files
-                && crate::sessions::is_sensitive_file_path(&canon.to_string_lossy())
-            {
+        match resolve_path_for_policy(&joined) {
+            Ok(resolved) => {
+                if cfg.mcp.block_sensitive_files
+                    && crate::sessions::is_sensitive_file_path(&resolved.to_string_lossy())
+                {
+                    return Err(format!(
+                        "{context}: attaching sensitive file '{file}' (resolves to '{}') is blocked by [mcp] block_sensitive_files = true in freemux.toml.",
+                        resolved.display()
+                    ));
+                }
+                if !cfg.mcp.allowed_roots.is_empty()
+                    && !is_within_allowed_roots(&resolved, &cfg.mcp.allowed_roots)
+                {
+                    return Err(format!(
+                        "{context}: attached file '{file}' resolves outside [mcp] allowed_roots in freemux.toml."
+                    ));
+                }
+            }
+            Err(reason) if !cfg.mcp.allowed_roots.is_empty() => {
                 return Err(format!(
-                    "{context}: attaching sensitive file '{file}' (resolves to '{}') is blocked by [mcp] block_sensitive_files = true in freemux.toml.",
-                    canon.display()
+                    "{context}: attached file '{file}' rejected: {reason}"
                 ));
             }
-            if !cfg.mcp.allowed_roots.is_empty()
-                && !is_within_allowed_roots(&canon, &cfg.mcp.allowed_roots)
-            {
-                return Err(format!(
-                    "{context}: attached file '{file}' resolves outside [mcp] allowed_roots in freemux.toml."
-                ));
-            }
+            Err(_) => {}
         }
     }
     Ok(())
@@ -1059,9 +1155,12 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             .or_else(|| role.and_then(|r| r.permission))
             .unwrap_or(cfg.defaults.permission);
         let step_ctx = format!("Step {}", idx + 1);
+        validate_mcp_backend(cfg, effective_backend, &step_ctx)?;
         validate_mcp_permission(cfg, effective_backend, effective_perm, &step_ctx)?;
         for fb in fallback_for(cfg, role, &step.fallback) {
-            validate_mcp_permission(cfg, fb, effective_perm, &format!("{step_ctx} fallback"))?;
+            let fb_ctx = format!("{step_ctx} fallback");
+            validate_mcp_backend(cfg, fb, &fb_ctx)?;
+            validate_mcp_permission(cfg, fb, effective_perm, &fb_ctx)?;
         }
         let effective_worktree = step.worktree || args.worktree;
         validate_mcp_worktree(cfg, effective_perm, effective_worktree, &step_ctx)?;
@@ -1142,9 +1241,12 @@ fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest,
             resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
         validate_mcp_cwd(cfg, &request.cwd, &task_ctx)?;
         validate_mcp_files(cfg, &request.cwd, &request.files, &task_ctx)?;
+        validate_mcp_backend(cfg, request.backend, &task_ctx)?;
         validate_mcp_permission(cfg, request.backend, request.permission, &task_ctx)?;
         for &fb in &request.fallback {
-            validate_mcp_permission(cfg, fb, request.permission, &format!("{task_ctx} fallback"))?;
+            let fb_ctx = format!("{task_ctx} fallback");
+            validate_mcp_backend(cfg, fb, &fb_ctx)?;
+            validate_mcp_permission(cfg, fb, request.permission, &fb_ctx)?;
         }
         validate_mcp_worktree(cfg, request.permission, request.worktree, &task_ctx)?;
         let label = explicit_label.unwrap_or_else(|| match &request.agent_name {
@@ -1205,8 +1307,10 @@ fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedR
             let req = resolve_run_request(cfg, parsed)?;
             validate_mcp_cwd(cfg, &req.cwd, "run_agent")?;
             validate_mcp_files(cfg, &req.cwd, &req.files, "run_agent")?;
+            validate_mcp_backend(cfg, req.backend, "run_agent")?;
             validate_mcp_permission(cfg, req.backend, req.permission, "run_agent")?;
             for &fb in &req.fallback {
+                validate_mcp_backend(cfg, fb, "run_agent fallback")?;
                 validate_mcp_permission(cfg, fb, req.permission, "run_agent fallback")?;
             }
             validate_mcp_worktree(cfg, req.permission, req.worktree, "run_agent")?;
@@ -2159,5 +2263,129 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("at most 16 steps"), "{err}");
+    }
+
+    #[test]
+    fn mcp_files_fail_closed_on_nonexistent_outside_allowed_roots_and_tilde() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(workspace.join("subdir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.mcp.allowed_roots = vec![workspace.clone()];
+
+        // Non-existent path escaping allowed_roots via `..` must fail closed.
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({
+                "backend": "opencode",
+                "prompt": "x",
+                "cwd": &workspace,
+                "files": ["../outside/new.txt"]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("allowed_roots") || err.contains("rejected"),
+            "{err}"
+        );
+
+        // Non-existent path inside an existing parent inside allowed_roots succeeds.
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({
+                    "backend": "opencode",
+                    "prompt": "x",
+                    "cwd": &workspace,
+                    "files": ["subdir/new.txt"]
+                }),
+            )
+            .is_ok()
+        );
+
+        // Non-existent intermediate traversal escaping allowed_roots fails closed on all OSes.
+        let trav_err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({
+                "backend": "opencode",
+                "prompt": "x",
+                "cwd": &workspace,
+                "files": ["missing/../../outside/new.txt"]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            trav_err.contains("allowed_roots") || trav_err.contains("rejected"),
+            "{trav_err}"
+        );
+
+        // Tilde paths are expanded rather than treated as workspace-relative non-existent strings.
+        let tilde_err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({
+                "backend": "opencode",
+                "prompt": "x",
+                "cwd": &workspace,
+                "files": ["~/.ssh/id_rsa"]
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(tilde_err.contains("block_sensitive_files"), "{tilde_err}");
+
+        if let Some(home) = crate::config::home_dir() {
+            assert_eq!(expand_tilde(Path::new("~")), home);
+            assert_eq!(expand_tilde(Path::new("~/projects")), home.join("projects"));
+        }
+    }
+
+    #[test]
+    fn mcp_allowed_backends_enforced_across_agent_chain_parallel_and_fallbacks() {
+        let mut cfg = AppConfig::default();
+        cfg.mcp.allowed_backends = vec![BackendKind::Opencode];
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": cwd })
+            )
+            .is_ok()
+        );
+
+        for bad in [
+            (
+                "run_agent",
+                json!({ "backend": "claude", "prompt": "x", "cwd": cwd }),
+            ),
+            (
+                "run_agent",
+                json!({ "backend": "opencode", "fallback": ["claude"], "prompt": "x", "cwd": cwd }),
+            ),
+            (
+                "run_chain",
+                json!({ "steps": "opencode->claude", "prompt": "x", "cwd": cwd }),
+            ),
+            (
+                "run_parallel",
+                json!({ "backends": ["opencode", "claude"], "prompt": "x", "cwd": cwd }),
+            ),
+        ] {
+            let err = prepare_run(&cfg, bad.0, bad.1).err().unwrap();
+            assert!(err.contains("allowed_backends"), "{err}");
+        }
     }
 }

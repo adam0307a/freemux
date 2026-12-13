@@ -128,6 +128,10 @@ pub struct McpConfig {
     pub allowed_roots: Vec<PathBuf>,
     /// Require `worktree = true` for any non-read-only MCP call (`safe-edit` / `yolo`).
     pub require_worktree: bool,
+    /// Optional backend allowlist for MCP calls (`run_agent`, `run_chain`, `run_parallel`, and
+    /// fallbacks). When empty, all installed backends are allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_backends: Vec<BackendKind>,
 }
 
 impl Default for McpConfig {
@@ -138,6 +142,7 @@ impl Default for McpConfig {
             block_sensitive_files: true,
             allowed_roots: Vec::new(),
             require_worktree: false,
+            allowed_backends: Vec::new(),
         }
     }
 }
@@ -657,6 +662,7 @@ prompt = "Fix: {{prev}}"
         assert!(def.mcp.block_sensitive_files);
         assert!(def.mcp.allowed_roots.is_empty());
         assert!(!def.mcp.require_worktree);
+        assert!(def.mcp.allowed_backends.is_empty());
         let serialized = toml::to_string(&def).unwrap();
         assert!(
             !serialized.contains("[mcp]"),
@@ -667,7 +673,7 @@ prompt = "Fix: {{prev}}"
         let toml_path = dir.path().join("freemux.toml");
         std::fs::write(
             &toml_path,
-            "[mcp]\nmax_permission = \"read-only\"\nallow_verify = true\nrequire_worktree = true\nallowed_roots = [\"/projects\"]\n",
+            "[mcp]\nmax_permission = \"read-only\"\nallow_verify = true\nrequire_worktree = true\nallowed_roots = [\"/projects\"]\nallowed_backends = [\"opencode\", \"codex\"]\n",
         )
         .unwrap();
         let restricted = AppConfig::load(Some(&toml_path)).unwrap();
@@ -677,6 +683,10 @@ prompt = "Fix: {{prev}}"
         assert_eq!(
             restricted.mcp.allowed_roots,
             vec![PathBuf::from("/projects")]
+        );
+        assert_eq!(
+            restricted.mcp.allowed_backends,
+            vec![BackendKind::Opencode, BackendKind::Codex]
         );
 
         std::fs::write(&toml_path, "[mcp]\nmax_permission = \"yolo\"\n").unwrap();
