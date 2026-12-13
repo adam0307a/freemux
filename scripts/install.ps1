@@ -27,8 +27,13 @@ try {
     Write-Host "Downloading $assetName ($tag)..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
 
+    # GitHub serves release assets as application/octet-stream, so
+    # Invoke-WebRequest's .Content is a Byte[] rather than a string; download
+    # to a file and read it back as text instead.
+    $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
     try {
-        $sumsText = (Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing).Content
+        Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
+        $sumsText = [IO.File]::ReadAllText($sumsPath)
     } catch {
         throw "Failed to download SHA256SUMS.txt from ${sumsUrl}: $_"
     }
