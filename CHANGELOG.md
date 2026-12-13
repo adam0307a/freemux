@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
 ### Added
 - Trusted global vs. untrusted project config isolation in `src/config.rs`: implicit `./freemux.toml` files can no longer override `[mcp]`, `[quota]`, `[defaults].verify`, or escalate permissions past `read-only`, and `prompt_file` paths are canonicalized inside their config directory.
 - `[mcp] allowed_roots`, `[mcp] require_worktree`, default `[mcp] allow_verify = false`, canonicalized symlink/path/ADS checking in `validate_mcp_files` & `is_sensitive_file_path`, and `redact_secrets` scrubbing on worktree `verify` `output_tail`.
@@ -15,7 +17,7 @@ All notable changes to this project will be documented in this file.
 - GitHub issue & PR templates (`.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`), `CODE_OF_CONDUCT.md`, headless `cargo test --no-default-features --locked` CI execution, and release binary size reporting to `$GITHUB_STEP_SUMMARY`.
 - Dirty worktree snapshot support in `src/worktree.rs`: uncommitted tracked edits and non-ignored untracked files are committed as a detached baseline inside temporary worktrees so workers see current local edits while diffing/applying only the worker's delta.
 - Formal `BackendCapabilities` matrix (`src/backends/mod.rs`) exposed on `BackendInfo` (`freemux doctor --json`, MCP `list_backends`), displayed in the `F1 Backends` detail pane, and reused by `export_session_context` for `attach --raw` eligibility.
-- `[mcp]` guardrails in `freemux.toml`: `max_permission` (defaults to `"safe-edit"`) and `allow_verify` (defaults to `true`) enforced across `run_agent`, `run_chain`, and `run_parallel` without restricting local CLI or TUI runs.
+- `[mcp]` guardrails in `freemux.toml`: `max_permission` (defaults to `"safe-edit"`) and `allow_verify` (defaults to `false`; opt in with `[mcp] allow_verify = true`) enforced across `run_agent`, `run_chain`, and `run_parallel` without restricting local CLI or TUI runs.
 - `[quota] enabled = false` config option and `FREEMUX_NO_QUOTA=1` environment variable to disable all quota lookups.
 - Expanded secret redaction in `src/sessions/redact.rs` covering 3-segment JWTs, `Bearer <token>`, `.env` / `key=value` / JSON labeled secrets, and `AWS_SECRET_ACCESS_KEY`.
 - `rust-toolchain.toml` (`1.100.0`), MSRV (`rust-version = "1.89"`), `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), and CI `cargo fmt --check` + default/headless `cargo clippy -- -D warnings` gates.
