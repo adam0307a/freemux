@@ -372,7 +372,7 @@ pub fn render_memory_markdown(
             "## Imported IDE Session ({} · {} · {})\n\n",
             base.ide_label, base.short_id, base.mode_label
         ));
-        out.push_str(base.markdown.trim());
+        out.push_str(redact_secrets(&base.markdown).trim());
         out.push_str("\n\n---\n\n");
     }
 
@@ -406,8 +406,9 @@ pub fn render_memory_markdown(
                     .filter(|m| !m.trim().is_empty())
                     .map(|m| format!(" · {m}"))
                     .unwrap_or_default();
-                let p = truncate_chars(&t.prompt, cap(MAX_TURN_PROMPT_CHARS));
-                let r = truncate_chars(&t.result, cap(MAX_TURN_RESULT_CHARS));
+                // Scrubbed again: a thread on disk may predate a secret type.
+                let p = truncate_chars(&redact_secrets(&t.prompt), cap(MAX_TURN_PROMPT_CHARS));
+                let r = truncate_chars(&redact_secrets(&t.result), cap(MAX_TURN_RESULT_CHARS));
                 format!(
                     "### Turn #{} ({}{})\n**User:**\n{}\n\n**Assistant ({}):**\n{}\n",
                     i + 1,
@@ -468,8 +469,8 @@ pub fn render_memory_markdown(
                 t.backend,
                 model_part,
                 t.status,
-                one_line(&t.prompt, cap(MAX_FAILED_PROMPT_CHARS)),
-                one_line(&t.result, cap(MAX_FAILED_RESULT_CHARS)),
+                one_line(&redact_secrets(&t.prompt), cap(MAX_FAILED_PROMPT_CHARS)),
+                one_line(&redact_secrets(&t.result), cap(MAX_FAILED_RESULT_CHARS)),
             ));
         }
     }
@@ -633,6 +634,36 @@ mod tests {
         assert!(md.contains("Turn #2 (deepseek"));
 
         assert!(render_memory_markdown(&loaded, Some("notes"), MemoryMode::Off).is_none());
+    }
+
+    #[test]
+    fn threads_saved_before_a_secret_type_was_known_are_redacted_when_rendered() {
+        // Put straight into the thread, the way an older build would have written them to disk.
+        let url = "postgres://admin:Zq9vLm2Rt7@db/app";
+        let mut thread = FreemuxThread::new(None);
+        thread.base_session = Some(ImportedSessionSnapshot {
+            ide_label: "Antigravity".to_string(),
+            short_id: "0e27640e".to_string(),
+            title: "t".to_string(),
+            mode_label: "Chat only".to_string(),
+            markdown: format!("base {url}"),
+        });
+        thread.turns.push(ThreadTurn {
+            ts_unix: 1,
+            backend: "opencode".to_string(),
+            model: None,
+            status: "success".to_string(),
+            prompt: format!("prompt {url}"),
+            result: format!("result {url}"),
+        });
+
+        let md = render_memory_markdown(&thread, None, MemoryMode::Thread).expect("rendered");
+        assert!(!md.contains("Zq9vLm2Rt7"), "{md}");
+        assert_eq!(
+            md.matches("postgres://admin:[REDACTED]@db/app").count(),
+            3,
+            "{md}"
+        );
     }
 
     #[test]
