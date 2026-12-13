@@ -1,21 +1,21 @@
 //! Per-backend quota visibility.
 //! Design: docs/superpowers/specs/2026-12-09-agent-quota-design.md
 
-pub mod creds;
-pub mod http;
-pub mod store;
-pub mod time;
 pub mod agy;
 pub mod claude;
 pub mod cline;
 pub mod codex;
 pub mod copilot;
+pub mod creds;
 pub mod deepseek;
 pub mod devin;
+pub mod display;
+pub mod http;
 pub mod kilo;
 pub mod kiro;
 pub mod opencode;
-pub mod display;
+pub mod store;
+pub mod time;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,11 @@ use crate::backends::BackendKind;
 
 /// The executable name a user would run to re-login (`claude`, `kiro-cli`, ...).
 pub fn cli_name(backend: BackendKind) -> &'static str {
-    backend.binary_candidates().first().copied().unwrap_or("cli")
+    backend
+        .binary_candidates()
+        .first()
+        .copied()
+        .unwrap_or("cli")
 }
 
 /// Traffic-light level for one backend's quota.
@@ -86,7 +90,10 @@ pub struct QuotaStatus {
     pub error: Option<String>,
     /// When a fetched Exhausted level stops blocking (unix seconds); only set for fetched
     /// Exhausted data, computed from the windows that can actually block.
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "time::ser_opt_rfc3339")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "time::ser_opt_rfc3339"
+    )]
     pub exhausted_until: Option<i64>,
 }
 
@@ -157,7 +164,11 @@ pub fn compute_level(data: &ProviderData) -> QuotaLevel {
         .iter()
         .filter_map(|w| {
             let p = w.used_percent?;
-            Some(if data.soft_labels.contains(&w.label) { p.min(99.0) } else { p })
+            Some(if data.soft_labels.contains(&w.label) {
+                p.min(99.0)
+            } else {
+                p
+            })
         })
         .collect();
     if used.is_empty() {
@@ -171,7 +182,11 @@ pub fn compute_level(data: &ProviderData) -> QuotaLevel {
     let min = used.iter().copied().fold(f64::MAX, f64::min);
     // A window with no reading counts as "not exhausted" under the all-windows rule.
     let unread = data.windows.iter().any(|w| w.used_percent.is_none());
-    let exhausted = if data.exhaust_when_all { !unread && min >= 100.0 } else { max >= 100.0 };
+    let exhausted = if data.exhaust_when_all {
+        !unread && min >= 100.0
+    } else {
+        max >= 100.0
+    };
     if exhausted {
         QuotaLevel::Exhausted
     } else if max >= 80.0 {
@@ -196,14 +211,20 @@ pub fn compute_exhausted_until(data: &ProviderData, fetched_at: i64) -> i64 {
         return fallback;
     }
     let resets = full.iter().filter_map(|w| w.resets_at_unix);
-    let end = if data.exhaust_when_all { resets.min() } else { resets.max() };
+    let end = if data.exhaust_when_all {
+        resets.min()
+    } else {
+        resets.max()
+    };
     end.unwrap_or(fallback)
 }
 
 type FetchFn = fn(&Path, i64) -> Result<ProviderData, FetchError>;
 
 /// Fetch raw data for `backend`. `None` for backends without a quota API.
-async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<ProviderData, FetchError>)> {
+async fn fetch_provider(
+    backend: BackendKind,
+) -> Option<(&'static str, Result<ProviderData, FetchError>)> {
     let now = now_unix();
     let (source, f): (&'static str, FetchFn) = match backend {
         BackendKind::Claude => (claude::SOURCE, claude::fetch),
@@ -226,9 +247,9 @@ async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<Pr
     Some((source, result))
 }
 
-/// Fetch one backend's quota and store it. Tests never touch the network.
+/// Fetch one backend's quota and store it. Tests and disabled quota never touch the network.
 pub async fn refresh(backend: BackendKind) -> QuotaStatus {
-    if cfg!(test) {
+    if cfg!(test) || !is_enabled() {
         return STORE.apply_local(backend, now_unix());
     }
     match fetch_provider(backend).await {
@@ -276,6 +297,30 @@ pub fn looks_rate_limited(text: &str) -> bool {
 }
 
 static BACKGROUND_REFRESH: AtomicBool = AtomicBool::new(false);
+static QUOTA_DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn is_truthy_env(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_disables_quota() -> bool {
+    std::env::var("FREEMUX_NO_QUOTA")
+        .ok()
+        .is_some_and(|v| is_truthy_env(&v))
+}
+
+/// Apply `[quota] enabled` from config at process startup (`tui`, `serve`).
+pub fn set_enabled(enabled: bool) {
+    QUOTA_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+/// False when disabled via `[quota] enabled = false` or `FREEMUX_NO_QUOTA=1`.
+pub fn is_enabled() -> bool {
+    !QUOTA_DISABLED.load(Ordering::Relaxed) && !env_disables_quota()
+}
 
 /// Long-lived processes (TUI, MCP server) call this so `after_run` refreshes quota in the
 /// background; one-shot CLI runs skip the pointless fetch.
@@ -291,6 +336,7 @@ pub fn after_run(backend: BackendKind, failure: Option<&str>) {
         STORE.mark_exhausted(backend, None, now);
     }
     if BACKGROUND_REFRESH.load(Ordering::Relaxed)
+        && is_enabled()
         && let Ok(handle) = tokio::runtime::Handle::try_current()
     {
         handle.spawn(refresh(backend));
@@ -306,8 +352,14 @@ pub fn effective_level(status: &QuotaStatus, now: i64) -> QuotaLevel {
     if status.level != QuotaLevel::Exhausted {
         return status.level;
     }
-    let until = status.exhausted_until.or(status.fetched_at.map(|f| f + EXHAUSTED_TTL_SECS));
-    if until.is_some_and(|u| u <= now) { QuotaLevel::Unknown } else { QuotaLevel::Exhausted }
+    let until = status
+        .exhausted_until
+        .or(status.fetched_at.map(|f| f + EXHAUSTED_TTL_SECS));
+    if until.is_some_and(|u| u <= now) {
+        QuotaLevel::Unknown
+    } else {
+        QuotaLevel::Exhausted
+    }
 }
 
 /// `Some("resets in 2h14m")` when the status blocks the backend.
@@ -337,11 +389,18 @@ mod tests {
     use super::*;
 
     fn win(pct: f64) -> QuotaWindow {
-        QuotaWindow { label: "5h".into(), used_percent: Some(pct), resets_at_unix: None }
+        QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(pct),
+            resets_at_unix: None,
+        }
     }
 
     fn data(windows: Vec<QuotaWindow>) -> ProviderData {
-        ProviderData { windows, ..Default::default() }
+        ProviderData {
+            windows,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -349,8 +408,14 @@ mod tests {
         assert_eq!(compute_level(&data(vec![win(0.0)])), QuotaLevel::Ok);
         assert_eq!(compute_level(&data(vec![win(79.0)])), QuotaLevel::Ok);
         assert_eq!(compute_level(&data(vec![win(80.0)])), QuotaLevel::Low);
-        assert_eq!(compute_level(&data(vec![win(100.0)])), QuotaLevel::Exhausted);
-        assert_eq!(compute_level(&data(vec![win(10.0), win(100.0)])), QuotaLevel::Exhausted);
+        assert_eq!(
+            compute_level(&data(vec![win(100.0)])),
+            QuotaLevel::Exhausted
+        );
+        assert_eq!(
+            compute_level(&data(vec![win(10.0), win(100.0)])),
+            QuotaLevel::Exhausted
+        );
         assert_eq!(compute_level(&ProviderData::default()), QuotaLevel::Unknown);
     }
 
@@ -370,11 +435,17 @@ mod tests {
     #[test]
     fn balance_is_informational() {
         let mut d = ProviderData {
-            balance: Some(Balance { amount: 0.0, currency: "USD".into() }),
+            balance: Some(Balance {
+                amount: 0.0,
+                currency: "USD".into(),
+            }),
             ..Default::default()
         };
         assert_eq!(compute_level(&d), QuotaLevel::Low);
-        d.balance = Some(Balance { amount: 4.2, currency: "USD".into() });
+        d.balance = Some(Balance {
+            amount: 4.2,
+            currency: "USD".into(),
+        });
         assert_eq!(compute_level(&d), QuotaLevel::Ok);
     }
 
@@ -422,9 +493,21 @@ mod tests {
         s.level = QuotaLevel::Exhausted;
         assert_eq!(exhausted_hint(&s, 0).as_deref(), Some("reset time unknown"));
         s.windows = vec![
-            QuotaWindow { label: "7d".into(), used_percent: Some(100.0), resets_at_unix: Some(7200) },
-            QuotaWindow { label: "5h".into(), used_percent: Some(100.0), resets_at_unix: Some(2460) },
-            QuotaWindow { label: "x".into(), used_percent: Some(10.0), resets_at_unix: Some(60) },
+            QuotaWindow {
+                label: "7d".into(),
+                used_percent: Some(100.0),
+                resets_at_unix: Some(7200),
+            },
+            QuotaWindow {
+                label: "5h".into(),
+                used_percent: Some(100.0),
+                resets_at_unix: Some(2460),
+            },
+            QuotaWindow {
+                label: "x".into(),
+                used_percent: Some(10.0),
+                resets_at_unix: Some(60),
+            },
         ];
         assert_eq!(exhausted_hint(&s, 0).as_deref(), Some("resets in 41m"));
     }
@@ -432,7 +515,11 @@ mod tests {
     #[test]
     fn soft_windows_never_exhaust_and_unread_blocks_all_rule() {
         let mut d = data(vec![
-            QuotaWindow { label: "7d opus".into(), used_percent: Some(100.0), resets_at_unix: None },
+            QuotaWindow {
+                label: "7d opus".into(),
+                used_percent: Some(100.0),
+                resets_at_unix: None,
+            },
             win(10.0),
         ]);
         d.soft_labels = vec!["7d opus".into()];
@@ -442,7 +529,11 @@ mod tests {
 
         let mut g = data(vec![
             win(100.0),
-            QuotaWindow { label: "unread".into(), used_percent: None, resets_at_unix: None },
+            QuotaWindow {
+                label: "unread".into(),
+                used_percent: None,
+                resets_at_unix: None,
+            },
         ]);
         g.exhaust_when_all = true;
         assert_ne!(compute_level(&g), QuotaLevel::Exhausted);
@@ -452,7 +543,11 @@ mod tests {
     fn effective_level_expires_stale_exhaustion() {
         let mut s = QuotaStatus::unknown("x", None, Some(1000));
         s.level = QuotaLevel::Exhausted;
-        s.windows = vec![QuotaWindow { label: "5h".into(), used_percent: Some(100.0), resets_at_unix: Some(2000) }];
+        s.windows = vec![QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(100.0),
+            resets_at_unix: Some(2000),
+        }];
         s.exhausted_until = Some(2000);
         assert_eq!(effective_level(&s, 1999), QuotaLevel::Exhausted);
         assert_eq!(effective_level(&s, 2000), QuotaLevel::Unknown);
@@ -486,5 +581,15 @@ mod tests {
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains(secret));
         assert!(!format!("{status:?}").contains(secret));
+    }
+
+    #[test]
+    fn truthy_env_recognizes_quota_disable_values() {
+        for v in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(is_truthy_env(v), "{v}");
+        }
+        for v in ["", "0", "false", "no", "off"] {
+            assert!(!is_truthy_env(v), "{v}");
+        }
     }
 }

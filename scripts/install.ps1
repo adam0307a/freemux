@@ -29,18 +29,20 @@ try {
 
     try {
         $sumsText = (Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing).Content
-        $expectedLine = ($sumsText -split "`n") | Where-Object { $_ -match [regex]::Escape($assetName) } | Select-Object -First 1
-        if ($expectedLine) {
-            $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
-            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($expectedHash -ne $actualHash) {
-                throw "SHA256 checksum mismatch for $assetName (expected $expectedHash, got $actualHash)"
-            }
-            Write-Host "SHA256 verified." -ForegroundColor Green
-        }
     } catch {
-        Write-Warning "Skipping SHA256 verification: $_"
+        throw "Failed to download SHA256SUMS.txt from ${sumsUrl}: $_"
     }
+    $pattern = "^\s*([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($assetName) + "\s*$"
+    $matched = ($sumsText -split "`r?`n") | Where-Object { $_ -match $pattern } | Select-Object -First 1
+    if (-not $matched -or -not ($matched -match $pattern)) {
+        throw "No SHA256 entry found for $assetName in SHA256SUMS.txt"
+    }
+    $expectedHash = $Matches[1].ToLowerInvariant()
+    $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expectedHash -ne $actualHash) {
+        throw "SHA256 checksum mismatch for $assetName (expected $expectedHash, got $actualHash)"
+    }
+    Write-Host "SHA256 verified." -ForegroundColor Green
 
     $extractDir = Join-Path $tmpDir "out"
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force

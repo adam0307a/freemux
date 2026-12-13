@@ -48,23 +48,39 @@ trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 echo "Downloading $ARCHIVE ($TAG)..."
 curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE"
 
-if curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
-  EXPECTED="$(grep " $ARCHIVE\$" "$TMP_DIR/SHA256SUMS.txt" | awk '{print $1}' || true)"
-  if [ -n "$EXPECTED" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      ACTUAL="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
-    else
-      ACTUAL=""
-    fi
-    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
-      echo "SHA256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)" >&2
-      exit 1
-    fi
-    [ -n "$ACTUAL" ] && echo "SHA256 verified."
-  fi
+if ! curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt"; then
+  echo "Failed to download SHA256SUMS.txt from $SUMS_URL" >&2
+  exit 1
 fi
+
+EXPECTED="$(awk -v file="$ARCHIVE" '{ name=$2; sub(/^\*/, "", name); if (name == file) { print tolower($1); exit } }' "$TMP_DIR/SHA256SUMS.txt")"
+case "$EXPECTED" in
+  ""|*[!0-9a-f]*)
+    echo "No valid SHA256 entry found for $ARCHIVE in SHA256SUMS.txt" >&2
+    exit 1
+    ;;
+esac
+if [ "${#EXPECTED}" -ne 64 ]; then
+  echo "No valid SHA256 entry found for $ARCHIVE in SHA256SUMS.txt" >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print tolower($1)}')"
+elif command -v openssl >/dev/null 2>&1; then
+  ACTUAL="$(openssl dgst -sha256 "$TMP_DIR/$ARCHIVE" | awk '{print tolower($NF)}')"
+else
+  echo "Cannot verify SHA256: install sha256sum, shasum, or openssl." >&2
+  exit 1
+fi
+
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "SHA256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)" >&2
+  exit 1
+fi
+echo "SHA256 verified."
 
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 BIN_SRC="$(find "$TMP_DIR" -type f -name freemux | head -n 1)"

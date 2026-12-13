@@ -61,6 +61,8 @@ impl ServeBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -105,7 +107,12 @@ impl ServeBridge {
             Err(anyhow!("server exited before it started listening"))
         })
         .await
-        .map_err(|_| anyhow!("server did not start within {}s", SERVE_START_TIMEOUT.as_secs()))??;
+        .map_err(|_| {
+            anyhow!(
+                "server did not start within {}s",
+                SERVE_START_TIMEOUT.as_secs()
+            )
+        })??;
         // Keep draining stdout so the server never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
@@ -262,7 +269,9 @@ impl ServeClient {
                 .header("Authorization", &self.auth)
                 .send_empty(),
         };
-        result.map(|_| ()).map_err(|e| anyhow!("answer question: {e}"))
+        result
+            .map(|_| ())
+            .map_err(|e| anyhow!("answer question: {e}"))
     }
 }
 
@@ -317,9 +326,11 @@ pub fn final_turn_from(messages: &Value) -> FinalTurn {
         }
     }
     FinalTurn {
-        text: texts.join("
+        text: texts.join(
+            "
 
-"),
+",
+        ),
         error,
     }
 }
@@ -427,8 +438,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         };
         out.push(TABLE[(n >> 18) as usize & 63] as char);
         out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -447,12 +466,18 @@ mod tests {
             parse_listen_url("kilo server listening on http://127.0.0.1:51234/\r").as_deref(),
             Some("http://127.0.0.1:51234")
         );
-        assert_eq!(parse_listen_url("Warning: OPENCODE_SERVER_PASSWORD is not set"), None);
+        assert_eq!(
+            parse_listen_url("Warning: OPENCODE_SERVER_PASSWORD is not set"),
+            None
+        );
     }
 
     #[test]
     fn base64_matches_reference() {
-        assert_eq!(base64_encode(b"opencode:testpw123"), "b3BlbmNvZGU6dGVzdHB3MTIz");
+        assert_eq!(
+            base64_encode(b"opencode:testpw123"),
+            "b3BlbmNvZGU6dGVzdHB3MTIz"
+        );
         assert_eq!(base64_encode(b"freemux:pw"), "ZnJlZW11eDpwdw==");
         assert_eq!(base64_encode(b"a"), "YQ==");
         assert_eq!(base64_encode(b"ab"), "YWI=");
@@ -461,7 +486,10 @@ mod tests {
 
     #[test]
     fn percent_encodes_windows_paths() {
-        assert_eq!(percent_encode(r"C:\Temp\çalış"), "C%3A%5CTemp%5C%C3%A7al%C4%B1%C5%9F");
+        assert_eq!(
+            percent_encode(r"C:\Temp\çalış"),
+            "C%3A%5CTemp%5C%C3%A7al%C4%B1%C5%9F"
+        );
     }
 
     #[test]
@@ -479,13 +507,19 @@ mod tests {
         ]);
         assert_eq!(
             final_turn_from(&raw),
-            FinalTurn { text: "ANSWER=Rust".into(), error: None }
+            FinalTurn {
+                text: "ANSWER=Rust".into(),
+                error: None
+            }
         );
         let failed = json!([
             {"info": {"role": "user"}, "parts": []},
             {"info": {"role": "assistant", "error": {"name": "APIError", "data": {"message": "Invalid key"}}}, "parts": []}
         ]);
-        assert_eq!(final_turn_from(&failed).error.as_deref(), Some("Invalid key"));
+        assert_eq!(
+            final_turn_from(&failed).error.as_deref(),
+            Some("Invalid key")
+        );
     }
 
     #[test]

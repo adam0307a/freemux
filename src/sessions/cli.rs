@@ -36,7 +36,11 @@ impl Roots {
         } else {
             data.clone()
         };
-        Self { home, data, app_data }
+        Self {
+            home,
+            data,
+            app_data,
+        }
     }
 
     /// Layout under a throwaway home, ignoring the machine's environment.
@@ -85,7 +89,9 @@ pub(super) fn turns(session: &IdeSession, mode: ContextMode) -> Result<Vec<Turn>
     };
     let path = &session.source_path;
     match session.ide {
-        IdeKind::Opencode | IdeKind::Kilo => opencode_turns(&open_db(path)?, &session.id, &mut out)?,
+        IdeKind::Opencode | IdeKind::Kilo => {
+            opencode_turns(&open_db(path)?, &session.id, &mut out)?
+        }
         IdeKind::Devin => devin_turns(&open_db(path)?, &session.id, &mut out)?,
         IdeKind::Cline => cline_turns(&read_json(path)?, &mut out),
         IdeKind::Copilot => json_lines(path)?.for_each(|v| copilot_record(&v, &mut out)),
@@ -326,7 +332,12 @@ fn scan_opencode(kind: IdeKind, roots: &Roots, max: usize) -> Result<Vec<IdeSess
     let mut latest: HashMap<String, SessionRow> = HashMap::new();
     let generations = [
         ("session", "message", "part", ""),
-        ("session_v2", "session_message", "session_message", " AND m.type = 'user'"),
+        (
+            "session_v2",
+            "session_message",
+            "session_message",
+            " AND m.type = 'user'",
+        ),
     ];
     for (sessions, messages, content, only_real) in generations {
         if !has_table(&conn, sessions) {
@@ -378,9 +389,8 @@ fn opencode_turns(conn: &Connection, id: &str, out: &mut Turns) -> Result<()> {
             )
             .is_ok();
     if has_new_rows && updated_at(conn, "session_v2", id) >= updated_at(conn, "session", id) {
-        let mut statement = conn.prepare(
-            "SELECT type, data FROM session_message WHERE session_id = ?1 ORDER BY seq",
-        )?;
+        let mut statement = conn
+            .prepare("SELECT type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")?;
         let mut rows = statement.query([id])?;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(0)?;
@@ -474,7 +484,11 @@ fn scan_devin(roots: &Roots, max: usize) -> Result<Vec<IdeSession>> {
 /// the session's head node is the conversation.
 fn devin_turns(conn: &Connection, id: &str, out: &mut Turns) -> Result<()> {
     let head: Option<i64> = conn
-        .query_row("SELECT main_chain_id FROM sessions WHERE id = ?1", [id], |r| r.get(0))
+        .query_row(
+            "SELECT main_chain_id FROM sessions WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
         .optional()?
         .flatten();
     let mut statement = conn.prepare(
@@ -528,14 +542,15 @@ fn strip_user_input(text: &str) -> &str {
 
 fn scan_cline(roots: &Roots, max: usize) -> Vec<IdeSession> {
     let root = roots.home.join(".cline").join("data").join("sessions");
-    let logs = newest(subdirs(&root).map(|dir| dir.join(format!("{}.messages.json", file_name(&dir)))));
+    let logs =
+        newest(subdirs(&root).map(|dir| dir.join(format!("{}.messages.json", file_name(&dir)))));
     logs.into_iter()
         .filter_map(|log| {
             let dir = log.path.parent()?;
             let id = file_name(dir);
             let meta = read_json(&dir.join(format!("{id}.json"))).ok()?;
-            let title = non_empty(&meta["metadata"]["title"])
-                .or_else(|| non_empty(&meta["prompt"]))?;
+            let title =
+                non_empty(&meta["metadata"]["title"]).or_else(|| non_empty(&meta["prompt"]))?;
             let cwd = non_empty(&meta["cwd"]);
             Some(session(
                 IdeKind::Cline,
@@ -626,7 +641,11 @@ fn copilot_record(v: &Value, out: &mut Turns) {
         "assistant.message" => out.say("Assistant", str_of(data, "content")),
         "tool.execution_start" => out.tool(&data["toolName"], &data["arguments"]),
         "tool.execution_complete" => {
-            out.output(data["result"].get("content").unwrap_or(&data["error"]["message"]));
+            out.output(
+                data["result"]
+                    .get("content")
+                    .unwrap_or(&data["error"]["message"]),
+            );
         }
         _ => {}
     }
@@ -688,7 +707,11 @@ fn first_kiro_prompt(path: &Path) -> Option<String> {
             list: Vec::new(),
         };
         kiro_record(&v, &mut turns);
-        turns.list.into_iter().find(|t| t.role == "User").map(|t| t.text)
+        turns
+            .list
+            .into_iter()
+            .find(|t| t.role == "User")
+            .map(|t| t.text)
     })
 }
 
@@ -741,14 +764,16 @@ fn read_zstd(path: &Path) -> Result<Vec<u8>> {
 
 fn scan_deepseek(roots: &Roots, max: usize) -> Vec<IdeSession> {
     let root = roots.home.join(".dsh").join("sessions");
-    let logs = subdirs(&root).flat_map(|project| subdirs(&project)).map(|dir| {
-        let current = dir.join("session.v4.jsonl.zstd");
-        if current.is_file() {
-            current
-        } else {
-            dir.join("session.jsonl.zstd")
-        }
-    });
+    let logs = subdirs(&root)
+        .flat_map(|project| subdirs(&project))
+        .map(|dir| {
+            let current = dir.join("session.v4.jsonl.zstd");
+            if current.is_file() {
+                current
+            } else {
+                dir.join("session.jsonl.zstd")
+            }
+        });
     newest(logs)
         .into_iter()
         .filter_map(|log| {
@@ -775,9 +800,13 @@ fn peek_deepseek(path: &Path) -> Option<(String, Option<String>)> {
     for line in log.split(|b| *b == b'\n') {
         // Streamed chunks dominate these logs; parse only the three records needed.
         let line = String::from_utf8_lossy(line);
-        if !["\"user/message\"", "\"session/title\"", "\"type\":\"session\""]
-            .iter()
-            .any(|marker| line.contains(marker))
+        if ![
+            "\"user/message\"",
+            "\"session/title\"",
+            "\"type\":\"session\"",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
         {
             continue;
         }
@@ -865,7 +894,13 @@ mod tests {
         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_archived INTEGER);
         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);";
 
-    fn v1_session(c: &Connection, id: &str, parent: Option<&str>, updated: i64, archived: Option<i64>) {
+    fn v1_session(
+        c: &Connection,
+        id: &str,
+        parent: Option<&str>,
+        updated: i64,
+        archived: Option<i64>,
+    ) {
         c.execute(
             "INSERT INTO session VALUES (?1, ?2, 'E:/proj', ?3, ?4, ?5)",
             rusqlite::params![id, parent, format!("title {id}"), updated, archived],
@@ -882,7 +917,13 @@ mod tests {
         for (i, part) in parts.iter().enumerate() {
             c.execute(
                 "INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![format!("{id}-{i}"), id, session, at + i as i64, part.to_string()],
+                rusqlite::params![
+                    format!("{id}-{i}"),
+                    id,
+                    session,
+                    at + i as i64,
+                    part.to_string()
+                ],
             )
             .unwrap();
         }
@@ -897,17 +938,45 @@ mod tests {
         v1_session(&c, "ses_child", Some("ses_main"), 1_700_000_001_000, None);
         v1_session(&c, "ses_archived", None, 1_700_000_002_000, Some(1));
         v1_session(&c, "ses_empty", None, 1_700_000_003_000, None);
-        v1_message(&c, "ses_main", "m1", 1, "user", &[
-            json!({"type":"text","text":"fix the bug"}),
-            json!({"type":"text","text":"<path>injected file</path>","synthetic":true}),
-        ]);
-        v1_message(&c, "ses_main", "m2", 10, "assistant", &[
-            json!({"type":"reasoning","text":"hidden"}),
-            json!({"type":"tool","tool":"bash","state":{"input":{"command":"ls"},"output":"a.rs"}}),
-            json!({"type":"text","text":"done"}),
-        ]);
-        v1_message(&c, "ses_child", "m3", 20, "user", &[json!({"type":"text","text":"sub task"})]);
-        v1_message(&c, "ses_archived", "m4", 30, "user", &[json!({"type":"text","text":"old"})]);
+        v1_message(
+            &c,
+            "ses_main",
+            "m1",
+            1,
+            "user",
+            &[
+                json!({"type":"text","text":"fix the bug"}),
+                json!({"type":"text","text":"<path>injected file</path>","synthetic":true}),
+            ],
+        );
+        v1_message(
+            &c,
+            "ses_main",
+            "m2",
+            10,
+            "assistant",
+            &[
+                json!({"type":"reasoning","text":"hidden"}),
+                json!({"type":"tool","tool":"bash","state":{"input":{"command":"ls"},"output":"a.rs"}}),
+                json!({"type":"text","text":"done"}),
+            ],
+        );
+        v1_message(
+            &c,
+            "ses_child",
+            "m3",
+            20,
+            "user",
+            &[json!({"type":"text","text":"sub task"})],
+        );
+        v1_message(
+            &c,
+            "ses_archived",
+            "m4",
+            30,
+            "user",
+            &[json!({"type":"text","text":"old"})],
+        );
         drop(c);
 
         let found = scan(IdeKind::Kilo, &roots, 10);
@@ -918,7 +987,10 @@ mod tests {
         assert!(found[0].size_bytes > 0);
 
         let chat = turns(&found[0], ContextMode::ChatOnly).unwrap();
-        assert_eq!(said(&chat), [("User", "fix the bug"), ("Assistant", "done")]);
+        assert_eq!(
+            said(&chat),
+            [("User", "fix the bug"), ("Assistant", "done")]
+        );
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&full), ["User", "Tool", "Tool Output", "Assistant"]);
         assert!(full[1].text.contains("bash") && full[1].text.contains("ls"));
@@ -929,11 +1001,28 @@ mod tests {
     fn opencode_reads_both_database_generations() {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
-        let c = db(&roots.data.join("opencode").join("opencode.db"), &format!("{V1}{V2}"));
+        let c = db(
+            &roots.data.join("opencode").join("opencode.db"),
+            &format!("{V1}{V2}"),
+        );
         v1_session(&c, "ses_old", None, 1_000_000, None);
-        v1_message(&c, "ses_old", "m1", 1, "user", &[json!({"type":"text","text":"old question"})]);
+        v1_message(
+            &c,
+            "ses_old",
+            "m1",
+            1,
+            "user",
+            &[json!({"type":"text","text":"old question"})],
+        );
         v1_session(&c, "ses_both", None, 2_000_000, None);
-        v1_message(&c, "ses_both", "m2", 1, "user", &[json!({"type":"text","text":"stale copy"})]);
+        v1_message(
+            &c,
+            "ses_both",
+            "m2",
+            1,
+            "user",
+            &[json!({"type":"text","text":"stale copy"})],
+        );
         for (id, updated) in [("ses_both", 3_000_000), ("ses_new", 4_000_000)] {
             c.execute(
                 "INSERT INTO session_v2 VALUES (?1, NULL, 'E:/proj', ?2, ?3, NULL)",
@@ -943,16 +1032,25 @@ mod tests {
             let rows = [
                 ("user", json!({"text":"new question"})),
                 ("synthetic", json!({"text":"shell finished"})),
-                ("assistant", json!({"content":[
-                    {"type":"reasoning","text":"hidden"},
-                    {"type":"tool","name":"read","state":{"input":{"path":"a.rs"},"content":[{"type":"text","text":"fn main"}]}},
-                    {"type":"text","text":"new answer"}
-                ]})),
+                (
+                    "assistant",
+                    json!({"content":[
+                        {"type":"reasoning","text":"hidden"},
+                        {"type":"tool","name":"read","state":{"input":{"path":"a.rs"},"content":[{"type":"text","text":"fn main"}]}},
+                        {"type":"text","text":"new answer"}
+                    ]}),
+                ),
             ];
             for (seq, (kind, data)) in rows.iter().enumerate() {
                 c.execute(
                     "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-                    rusqlite::params![format!("{id}-{seq}"), id, kind, seq as i64, data.to_string()],
+                    rusqlite::params![
+                        format!("{id}-{seq}"),
+                        id,
+                        kind,
+                        seq as i64,
+                        data.to_string()
+                    ],
                 )
                 .unwrap();
             }
@@ -962,7 +1060,10 @@ mod tests {
         let found = scan(IdeKind::Opencode, &roots, 10);
         assert_eq!(ids(&found), ["ses_new", "ses_both", "ses_old"]);
         let both = turns(&found[1], ContextMode::ChatOnly).unwrap();
-        assert_eq!(said(&both), [("User", "new question"), ("Assistant", "new answer")]);
+        assert_eq!(
+            said(&both),
+            [("User", "new question"), ("Assistant", "new answer")]
+        );
         let old = turns(&found[2], ContextMode::ChatOnly).unwrap();
         assert_eq!(said(&old), [("User", "old question")]);
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
@@ -991,14 +1092,54 @@ mod tests {
             )
             .unwrap();
         };
-        node("quiet-fox", 0, None, json!({"role":"system","content":"rules"}));
-        node("quiet-fox", 1, Some(0), json!({"role":"assistant","content":"abandoned answer"}));
-        node("quiet-fox", 2, None, json!({"role":"system","content":"rules"}));
-        node("quiet-fox", 3, Some(2), json!({"role":"user","content":"why does login fail"}));
-        node("quiet-fox", 4, Some(3), json!({"role":"assistant","content":"","tool_calls":[{"name":"exec","arguments":{"command":"cargo test"}}]}));
-        node("quiet-fox", 6, Some(4), json!({"role":"tool","content":"1 failed"}));
-        node("quiet-fox", 5, Some(6), json!({"role":"assistant","content":"token expired"}));
-        node("hidden-owl", 0, None, json!({"role":"user","content":"secret"}));
+        node(
+            "quiet-fox",
+            0,
+            None,
+            json!({"role":"system","content":"rules"}),
+        );
+        node(
+            "quiet-fox",
+            1,
+            Some(0),
+            json!({"role":"assistant","content":"abandoned answer"}),
+        );
+        node(
+            "quiet-fox",
+            2,
+            None,
+            json!({"role":"system","content":"rules"}),
+        );
+        node(
+            "quiet-fox",
+            3,
+            Some(2),
+            json!({"role":"user","content":"why does login fail"}),
+        );
+        node(
+            "quiet-fox",
+            4,
+            Some(3),
+            json!({"role":"assistant","content":"","tool_calls":[{"name":"exec","arguments":{"command":"cargo test"}}]}),
+        );
+        node(
+            "quiet-fox",
+            6,
+            Some(4),
+            json!({"role":"tool","content":"1 failed"}),
+        );
+        node(
+            "quiet-fox",
+            5,
+            Some(6),
+            json!({"role":"assistant","content":"token expired"}),
+        );
+        node(
+            "hidden-owl",
+            0,
+            None,
+            json!({"role":"user","content":"secret"}),
+        );
         drop(c);
 
         let found = scan(IdeKind::Devin, &roots, 10);
@@ -1007,7 +1148,13 @@ mod tests {
         assert_eq!(found[0].modified_unix, 1_700_000_000);
 
         let chat = turns(&found[0], ContextMode::ChatOnly).unwrap();
-        assert_eq!(said(&chat), [("User", "why does login fail"), ("Assistant", "token expired")]);
+        assert_eq!(
+            said(&chat),
+            [
+                ("User", "why does login fail"),
+                ("Assistant", "token expired")
+            ]
+        );
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&full), ["User", "Tool", "Tool Output", "Assistant"]);
     }
@@ -1016,10 +1163,18 @@ mod tests {
     fn full_history_keeps_worker_cli_tool_io_whole() {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
-        let dir = home.path().join(".cline").join("data").join("sessions").join("a1");
+        let dir = home
+            .path()
+            .join(".cline")
+            .join("data")
+            .join("sessions")
+            .join("a1");
         let path = format!("{}ARGS_END", "x".repeat(500));
         let output = format!("{}OUTPUT_END", "y".repeat(3_000));
-        write(&dir.join("a1.json"), &json!({"session_id":"a1","cwd":"E:/proj","prompt":"go","metadata":{}}).to_string());
+        write(
+            &dir.join("a1.json"),
+            &json!({"session_id":"a1","cwd":"E:/proj","prompt":"go","metadata":{}}).to_string(),
+        );
         write(&dir.join("a1.messages.json"), &json!({"messages":[
             {"role":"user","content":[{"type":"text","text":"go"}]},
             {"role":"assistant","content":[{"type":"tool_use","name":"read_file","input":{"path": path}}]},
@@ -1039,7 +1194,12 @@ mod tests {
     fn cline_reads_its_history_and_strips_input_wrappers() {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
-        let dir = home.path().join(".cline").join("data").join("sessions").join("a1");
+        let dir = home
+            .path()
+            .join(".cline")
+            .join("data")
+            .join("sessions")
+            .join("a1");
         write(&dir.join("a1.json"), &json!({"session_id":"a1","cwd":"E:/proj","prompt":"<user_input mode=\"act\">add tests</user_input>","metadata":{}}).to_string());
         write(&dir.join("a1.messages.json"), &json!({"messages":[
             {"role":"user","content":[{"type":"text","text":"<user_input mode=\"act\">add tests</user_input>"}]},
@@ -1063,15 +1223,21 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
         let state = home.path().join(".copilot").join("session-state");
-        jsonl(&state.join("c1").join("events.jsonl"), &[
-            json!({"type":"session.start","data":{"context":{"cwd":"E:/proj"}}}),
-            json!({"type":"user.message","data":{"content":"hello","transformedContent":"<ctx>hello</ctx>"}}),
-            json!({"type":"tool.execution_start","data":{"toolName":"view","arguments":{"path":"a.rs"}}}),
-            json!({"type":"tool.execution_complete","data":{"success":true,"result":{"content":"fn main"}}}),
-            json!({"type":"assistant.message","data":{"content":""}}),
-            json!({"type":"assistant.message","data":{"content":"hi"}}),
-        ]);
-        jsonl(&state.join("empty").join("events.jsonl"), &[json!({"type":"session.start","data":{}})]);
+        jsonl(
+            &state.join("c1").join("events.jsonl"),
+            &[
+                json!({"type":"session.start","data":{"context":{"cwd":"E:/proj"}}}),
+                json!({"type":"user.message","data":{"content":"hello","transformedContent":"<ctx>hello</ctx>"}}),
+                json!({"type":"tool.execution_start","data":{"toolName":"view","arguments":{"path":"a.rs"}}}),
+                json!({"type":"tool.execution_complete","data":{"success":true,"result":{"content":"fn main"}}}),
+                json!({"type":"assistant.message","data":{"content":""}}),
+                json!({"type":"assistant.message","data":{"content":"hi"}}),
+            ],
+        );
+        jsonl(
+            &state.join("empty").join("events.jsonl"),
+            &[json!({"type":"session.start","data":{}})],
+        );
 
         let found = scan(IdeKind::Copilot, &roots, 10);
         assert_eq!(ids(&found), ["c1"]);
@@ -1091,32 +1257,53 @@ mod tests {
         let sessions = home.path().join(".kiro").join("sessions");
 
         let ide = sessions.join("abc123").join("sess_1");
-        write(&ide.join("session.json"), &json!({"id":"sess_1","title":"IDE chat","workspacePaths":["E:/proj"]}).to_string());
-        jsonl(&ide.join("messages.jsonl"), &[
-            json!({"payload":{"type":"user","content":"ide question"}}),
-            json!({"payload":{"type":"assistant","operationType":"Reasoning","content":"hidden"}}),
-            json!({"payload":{"type":"tool_call","toolName":"read","args":{"path":"a.rs"}}}),
-            json!({"payload":{"type":"tool_result","content":"fn main"}}),
-            json!({"payload":{"type":"assistant","operationType":"Say","content":"ide answer"}}),
-        ]);
+        write(
+            &ide.join("session.json"),
+            &json!({"id":"sess_1","title":"IDE chat","workspacePaths":["E:/proj"]}).to_string(),
+        );
+        jsonl(
+            &ide.join("messages.jsonl"),
+            &[
+                json!({"payload":{"type":"user","content":"ide question"}}),
+                json!({"payload":{"type":"assistant","operationType":"Reasoning","content":"hidden"}}),
+                json!({"payload":{"type":"tool_call","toolName":"read","args":{"path":"a.rs"}}}),
+                json!({"payload":{"type":"tool_result","content":"fn main"}}),
+                json!({"payload":{"type":"assistant","operationType":"Say","content":"ide answer"}}),
+            ],
+        );
 
-        write(&sessions.join("cli").join("u1.json"), &json!({"session_id":"u1","cwd":"E:/cli","title":"CLI chat"}).to_string());
-        jsonl(&sessions.join("cli").join("u1.jsonl"), &[
-            json!({"kind":"Prompt","data":{"content":[{"kind":"text","data":"cli question"}]}}),
-            json!({"kind":"AssistantMessage","data":{"content":[{"kind":"thinking","data":{"text":"hidden"}},{"kind":"text","data":"cli answer"},{"kind":"toolUse","data":{"name":"shell","input":{"cmd":"ls"}}}]}}),
-            json!({"kind":"ToolResults","data":{"content":[{"kind":"toolResult","data":{"content":[{"kind":"text","data":"a.rs"}]}}]}}),
-        ]);
-        write(&sessions.join("cli").join("u2.json"), &json!({"session_id":"u2","title":"never used"}).to_string());
+        write(
+            &sessions.join("cli").join("u1.json"),
+            &json!({"session_id":"u1","cwd":"E:/cli","title":"CLI chat"}).to_string(),
+        );
+        jsonl(
+            &sessions.join("cli").join("u1.jsonl"),
+            &[
+                json!({"kind":"Prompt","data":{"content":[{"kind":"text","data":"cli question"}]}}),
+                json!({"kind":"AssistantMessage","data":{"content":[{"kind":"thinking","data":{"text":"hidden"}},{"kind":"text","data":"cli answer"},{"kind":"toolUse","data":{"name":"shell","input":{"cmd":"ls"}}}]}}),
+                json!({"kind":"ToolResults","data":{"content":[{"kind":"toolResult","data":{"content":[{"kind":"text","data":"a.rs"}]}}]}}),
+            ],
+        );
+        write(
+            &sessions.join("cli").join("u2.json"),
+            &json!({"session_id":"u2","title":"never used"}).to_string(),
+        );
         write(&sessions.join("cli").join("u2.jsonl"), "");
 
         let mut found = scan(IdeKind::Kiro, &roots, 10);
         found.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(ids(&found), ["sess_1", "u1"]);
-        assert_eq!((found[0].title.as_str(), found[1].title.as_str()), ("IDE chat", "CLI chat"));
+        assert_eq!(
+            (found[0].title.as_str(), found[1].title.as_str()),
+            ("IDE chat", "CLI chat")
+        );
         assert_eq!(found[1].cwd.as_deref(), Some("E:/cli"));
 
         let chat = turns(&found[0], ContextMode::ChatOnly).unwrap();
-        assert_eq!(said(&chat), [("User", "ide question"), ("Assistant", "ide answer")]);
+        assert_eq!(
+            said(&chat),
+            [("User", "ide question"), ("Assistant", "ide answer")]
+        );
         let cli = turns(&found[1], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&cli), ["User", "Assistant", "Tool", "Tool Output"]);
         assert_eq!(cli[3].text, "a.rs");
@@ -1126,14 +1313,25 @@ mod tests {
     fn deepseek_reads_logs_made_of_many_compressed_frames() {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
-        let dir = home.path().join(".dsh").join("sessions").join("--proj--").join("session-1");
+        let dir = home
+            .path()
+            .join(".dsh")
+            .join("sessions")
+            .join("--proj--")
+            .join("session-1");
         let frame = |records: &[Value]| {
             let text: String = records.iter().map(|r| format!("{r}\n")).collect();
-            ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
+            ruzstd::encoding::compress_to_vec(
+                text.as_bytes(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            )
         };
         let user = |kind: &str, text: &str| json!({"type":"user/message","data":{"source":{"kind":kind},"content":[{"type":"text","text":text}]}});
         let mut log = frame(&[json!({"type":"session","id":"session-1","cwd":"E:/proj"})]);
-        log.extend(frame(&[user("runtime-context", "injected"), user("user", "explain this")]));
+        log.extend(frame(&[
+            user("runtime-context", "injected"),
+            user("user", "explain this"),
+        ]));
         log.extend(frame(&[
             json!({"type":"assistant/message","data":{"message":{"content":[{"type":"reasoning","text":"hidden"},{"type":"text","text":"it parses"}]}}}),
             json!({"type":"tool/call","data":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}),
@@ -1149,7 +1347,10 @@ mod tests {
         assert_eq!(found[0].cwd.as_deref(), Some("E:/proj"));
 
         let chat = turns(&found[0], ContextMode::ChatOnly).unwrap();
-        assert_eq!(said(&chat), [("User", "explain this"), ("Assistant", "it parses")]);
+        assert_eq!(
+            said(&chat),
+            [("User", "explain this"), ("Assistant", "it parses")]
+        );
         let full = turns(&found[0], ContextMode::FullTrace).unwrap();
         assert_eq!(roles(&full), ["User", "Assistant", "Tool", "Tool Output"]);
     }
@@ -1187,7 +1388,14 @@ mod tests {
             [],
         )
         .unwrap();
-        v1_message(&c, "s", "m1", 1, "user", &[json!({"type":"text","text":"hi"})]);
+        v1_message(
+            &c,
+            "s",
+            "m1",
+            1,
+            "user",
+            &[json!({"type":"text","text":"hi"})],
+        );
         drop(c);
 
         let found = scan(IdeKind::Kilo, &roots, 10);

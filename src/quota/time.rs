@@ -80,7 +80,9 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     }
     let mut tail = rest.get(8..)?;
     if let Some(frac) = tail.strip_prefix('.') {
-        let n = frac.find(|c: char| !c.is_ascii_digit()).unwrap_or(frac.len());
+        let n = frac
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(frac.len());
         if n == 0 {
             return None;
         }
@@ -152,8 +154,14 @@ mod tests {
     #[test]
     fn parses_utc_offset_fraction_and_date_only() {
         assert_eq!(parse_rfc3339("2026-01-22T09:00:00Z"), Some(JAN_22_0900));
-        assert_eq!(parse_rfc3339("2026-01-22T12:00:00+03:00"), Some(JAN_22_0900));
-        assert_eq!(parse_rfc3339("2026-01-22T09:00:00.123456+00:00"), Some(JAN_22_0900));
+        assert_eq!(
+            parse_rfc3339("2026-01-22T12:00:00+03:00"),
+            Some(JAN_22_0900)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-01-22T09:00:00.123456+00:00"),
+            Some(JAN_22_0900)
+        );
         assert_eq!(parse_rfc3339("2027-01-01"), Some(1_798_761_600));
         assert_eq!(parse_rfc3339("garbage"), None);
         assert_eq!(parse_rfc3339("2026-13-01"), None);
@@ -162,7 +170,10 @@ mod tests {
     #[test]
     fn formats_round_trip() {
         assert_eq!(format_rfc3339(JAN_22_0900), "2026-01-22T09:00:00Z");
-        assert_eq!(parse_rfc3339(&format_rfc3339(JAN_22_0900)), Some(JAN_22_0900));
+        assert_eq!(
+            parse_rfc3339(&format_rfc3339(JAN_22_0900)),
+            Some(JAN_22_0900)
+        );
     }
 
     #[test]
@@ -188,7 +199,10 @@ mod tests {
 
     #[test]
     fn parses_negative_offset_and_space_separator() {
-        assert_eq!(parse_rfc3339("2026-01-22T04:00:00-05:00"), Some(JAN_22_0900));
+        assert_eq!(
+            parse_rfc3339("2026-01-22T04:00:00-05:00"),
+            Some(JAN_22_0900)
+        );
         assert_eq!(parse_rfc3339("2026-01-22 09:00:00Z"), Some(JAN_22_0900));
     }
 

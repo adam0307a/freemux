@@ -118,7 +118,11 @@ fn objects(text: &str) -> Vec<(usize, Vec<(&str, Member)>)> {
                     };
                     if let Some((_, members)) = open.last_mut() {
                         let name = text.get(i + 1..end.saturating_sub(1)).unwrap_or_default();
-                        let member = Member { key: i, value, end: value_end };
+                        let member = Member {
+                            key: i,
+                            value,
+                            end: value_end,
+                        };
                         members.push((name, member));
                     }
                     i = value_end.max(colon + 1);
@@ -160,8 +164,7 @@ pub fn default_profile(text: &str) -> Option<String> {
 
 /// `opacity` of the profile `guid`: `None` if there is no such profile.
 pub fn get_opacity(text: &str, guid: &str) -> Option<Option<String>> {
-    find_profile(text, guid)
-        .map(|(_, opacity)| opacity.map(|m| text[m.value..m.end].to_string()))
+    find_profile(text, guid).map(|(_, opacity)| opacity.map(|m| text[m.value..m.end].to_string()))
 }
 
 /// Settings text with that profile's `opacity` set (or removed), keeping
@@ -254,8 +257,14 @@ fn apply_to(settings: &Path, state: &Path, guid: &str, level: u8) -> std::io::Re
         let Some(current) = get_opacity(&text, guid) else {
             return Ok(());
         };
-        if !saved.lines().any(|l| l.split_once(' ').is_some_and(|(g, _)| g == guid)) {
-            saved.push_str(&format!("{guid} {}\n", current.as_deref().unwrap_or("none")));
+        if !saved
+            .lines()
+            .any(|l| l.split_once(' ').is_some_and(|(g, _)| g == guid))
+        {
+            saved.push_str(&format!(
+                "{guid} {}\n",
+                current.as_deref().unwrap_or("none")
+            ));
             if let Some(parent) = state.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -372,14 +381,28 @@ mod tests {
         let red = Color::Rgb(200, 0, 0);
         let area = Rect::new(0, 0, 4, 1);
         let mut buf = Buffer::empty(area);
-        buf[(0, 0)].set_char('a').set_style(Style::default().fg(red).bg(canvas));
-        buf[(1, 0)].set_char('▀').set_style(Style::default().fg(canvas).bg(red));
-        buf[(2, 0)].set_char('▄').set_style(Style::default().fg(canvas).bg(red));
-        buf[(3, 0)].set_char('x').set_style(Style::default().bg(red));
+        buf[(0, 0)]
+            .set_char('a')
+            .set_style(Style::default().fg(red).bg(canvas));
+        buf[(1, 0)]
+            .set_char('▀')
+            .set_style(Style::default().fg(canvas).bg(red));
+        buf[(2, 0)]
+            .set_char('▄')
+            .set_style(Style::default().fg(canvas).bg(red));
+        buf[(3, 0)]
+            .set_char('x')
+            .set_style(Style::default().bg(red));
 
         clear_background(&mut buf, area, canvas);
 
-        let cell = |x: u16| (buf[(x, 0)].symbol().to_string(), buf[(x, 0)].fg, buf[(x, 0)].bg);
+        let cell = |x: u16| {
+            (
+                buf[(x, 0)].symbol().to_string(),
+                buf[(x, 0)].fg,
+                buf[(x, 0)].bg,
+            )
+        };
         assert_eq!(cell(0), ("a".into(), red, Color::Reset));
         assert_eq!(cell(1), ("▄".into(), red, Color::Reset));
         assert_eq!(cell(2), ("▀".into(), red, Color::Reset));

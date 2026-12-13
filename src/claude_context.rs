@@ -300,7 +300,12 @@ mod tests {
         let (home, repo, memory) = fixture();
         note(&memory, "MEMORY.md", "- index", 300);
         note(&memory, "old.md", "old", 200);
-        note(&memory, "huge.md", &"x ".repeat(MAX_CLAUDE_MEMORY_CHARS), 100);
+        note(
+            &memory,
+            "huge.md",
+            &"x ".repeat(MAX_CLAUDE_MEMORY_CHARS),
+            100,
+        );
         note(&memory, "new.md", "new", 10);
         note(&memory, "ignored.txt", "no", 0);
 
@@ -321,7 +326,10 @@ mod tests {
         let (home, repo, memory) = fixture();
         let secret = "ghp_abcdefghijklmnop1234567890";
         let body = "y".repeat(MAX_CLAUDE_MD_CHARS);
-        write(&repo.path().join("CLAUDE.md"), &format!("token {secret}\n{body}"));
+        write(
+            &repo.path().join("CLAUDE.md"),
+            &format!("token {secret}\n{body}"),
+        );
         note(&memory, "a.md", &format!("key {secret}"), 0);
 
         let ctx = collect(home.path(), repo.path(), Include::ALL);
@@ -331,7 +339,10 @@ mod tests {
         assert!(!ctx.notes[0].1.contains(secret));
         assert_eq!(ctx.tags(), ["+CLAUDE.md", "+Claude memory"]);
 
-        let nothing = Include { claude_md: false, memory: false };
+        let nothing = Include {
+            claude_md: false,
+            memory: false,
+        };
         assert!(collect(home.path(), repo.path(), nothing).is_empty());
         let missing = repo.path().join("no-such-dir");
         assert!(collect(home.path(), &missing, Include::ALL).is_empty());
@@ -351,8 +362,14 @@ mod tests {
     #[test]
     fn claude_alone_is_not_told_what_it_already_reads() {
         use BackendKind::{Claude, Opencode};
-        let none = Include { claude_md: false, memory: false };
-        let md_only = Include { claude_md: true, memory: false };
+        let none = Include {
+            claude_md: false,
+            memory: false,
+        };
+        let md_only = Include {
+            claude_md: true,
+            memory: false,
+        };
         assert_eq!(Include::for_run(&[Claude], false), none);
         assert_eq!(Include::for_run(&[Claude], true), md_only);
         assert_eq!(Include::for_run(&[Claude, Opencode], false), Include::ALL);
@@ -363,7 +380,10 @@ mod tests {
     #[test]
     fn folder_names_follow_claude() {
         assert_eq!(project_dir_name(Path::new(r"E:\agentmux")), "E--agentmux");
-        assert_eq!(project_dir_name(Path::new("/home/me/my.app")), "-home-me-my-app");
+        assert_eq!(
+            project_dir_name(Path::new("/home/me/my.app")),
+            "-home-me-my-app"
+        );
         assert_eq!(project_dir_name(Path::new(r"C:\Masaüstü")), "C--Masa-st-");
     }
 
@@ -379,10 +399,16 @@ mod tests {
         let gitdir = main.join(".git/worktrees/wt");
         write(&wt.join(".git"), &format!("gitdir: {}\n", gitdir.display()));
 
-        let linked = RepoRoots { work: real_path(&wt), main: real_path(&main) };
+        let linked = RepoRoots {
+            work: real_path(&wt),
+            main: real_path(&main),
+        };
         assert_eq!(repo_roots(&wt), linked);
         assert_eq!(repo_roots(&main.join("src")).main, real_path(&main));
-        assert_eq!(repo_roots(&main.join("sub")).main, real_path(&main.join("sub")));
+        assert_eq!(
+            repo_roots(&main.join("sub")).main,
+            real_path(&main.join("sub"))
+        );
 
         let plain = tmp.path().join("plain");
         fs::create_dir(&plain).unwrap();
@@ -403,7 +429,10 @@ mod tests {
 
         let user = home.path().join(".claude/settings.json");
         write(&user, r#"{"autoMemoryDirectory":"~/notes"}"#);
-        assert_eq!(memory_dir(home.path(), repo.path()), home.path().join("notes"));
+        assert_eq!(
+            memory_dir(home.path(), repo.path()),
+            home.path().join("notes")
+        );
 
         write(&user, "{ not json");
         assert_eq!(memory_dir(home.path(), repo.path()), default);

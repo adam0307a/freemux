@@ -153,9 +153,10 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedClaudeOutput {
                 {
                     for item in arr {
                         if item.get("type").and_then(Value::as_str) == Some("text")
-                            && let Some(t) = item.get("text").and_then(Value::as_str) {
-                                assistant_parts.push(t.to_string());
-                            }
+                            && let Some(t) = item.get("text").and_then(Value::as_str)
+                        {
+                            assistant_parts.push(t.to_string());
+                        }
                     }
                 }
             }

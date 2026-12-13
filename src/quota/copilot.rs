@@ -11,13 +11,21 @@ pub const SOURCE: &str = "copilot_internal/user";
 const URL: &str = "https://api.github.com/copilot_internal/user";
 
 pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
-    let snaps = v.get("quota_snapshots").filter(|s| s.is_object()).ok_or(FetchError::Unsupported)?;
-    let reset = v.get("quota_reset_date").and_then(Value::as_str).and_then(parse_rfc3339);
+    let snaps = v
+        .get("quota_snapshots")
+        .filter(|s| s.is_object())
+        .ok_or(FetchError::Unsupported)?;
+    let reset = v
+        .get("quota_reset_date")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339);
     let mut windows = Vec::new();
     let mut any_unlimited = false;
     let mut soft_labels = Vec::new();
     for (key, label) in [("premium_interactions", "premium"), ("chat", "chat")] {
-        let Some(s) = snaps.get(key).filter(|s| s.is_object()) else { continue };
+        let Some(s) = snaps.get(key).filter(|s| s.is_object()) else {
+            continue;
+        };
         if s.get("unlimited").and_then(Value::as_bool).unwrap_or(false) {
             any_unlimited = true;
             continue;
@@ -26,9 +34,14 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         if s.get("entitlement").and_then(Value::as_f64) == Some(0.0) {
             continue;
         }
-        let Some(remaining) = s.get("percent_remaining").and_then(Value::as_f64) else { continue };
+        let Some(remaining) = s.get("percent_remaining").and_then(Value::as_f64) else {
+            continue;
+        };
         // With overage permitted, hitting 100% bills extra instead of blocking.
-        if s.get("overage_permitted").and_then(Value::as_bool).unwrap_or(false) {
+        if s.get("overage_permitted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             soft_labels.push(label.to_string());
         }
         windows.push(QuotaWindow {
@@ -38,12 +51,20 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         });
     }
     if windows.is_empty() && any_unlimited {
-        windows.push(QuotaWindow { label: "unlimited".to_string(), used_percent: Some(0.0), resets_at_unix: None });
+        windows.push(QuotaWindow {
+            label: "unlimited".to_string(),
+            used_percent: Some(0.0),
+            resets_at_unix: None,
+        });
     }
     if windows.is_empty() {
         return Err(FetchError::Unsupported);
     }
-    Ok(ProviderData { windows, soft_labels, ..Default::default() })
+    Ok(ProviderData {
+        windows,
+        soft_labels,
+        ..Default::default()
+    })
 }
 
 pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
@@ -109,8 +130,14 @@ mod tests {
                 "entitlement": 300, "percent_remaining": 0.0, "unlimited": false, "overage_permitted": overage
             }}})
         };
-        assert_eq!(compute_level(&parse(&mk(true), 0).unwrap()), QuotaLevel::Low);
-        assert_eq!(compute_level(&parse(&mk(false), 0).unwrap()), QuotaLevel::Exhausted);
+        assert_eq!(
+            compute_level(&parse(&mk(true), 0).unwrap()),
+            QuotaLevel::Low
+        );
+        assert_eq!(
+            compute_level(&parse(&mk(false), 0).unwrap()),
+            QuotaLevel::Exhausted
+        );
     }
 
     #[test]

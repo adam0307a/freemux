@@ -19,11 +19,16 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         ("seven_day_opus", "7d opus"),
         ("seven_day_sonnet", "7d sonnet"),
     ] {
-        let Some(w) = obj.get(key).filter(|w| w.is_object()) else { continue };
+        let Some(w) = obj.get(key).filter(|w| w.is_object()) else {
+            continue;
+        };
         windows.push(QuotaWindow {
             label: label.to_string(),
             used_percent: w.get("utilization").and_then(Value::as_f64),
-            resets_at_unix: w.get("resets_at").and_then(Value::as_str).and_then(parse_rfc3339),
+            resets_at_unix: w
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339),
         });
     }
     if windows.is_empty() {
@@ -32,13 +37,20 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
     }
     // Only the 5h and 7d windows can block the backend; per-model windows are capped at Low,
     // and so is everything when extra usage (paid overage) is enabled.
-    let extra = v.pointer("/extra_usage/is_enabled").and_then(Value::as_bool).unwrap_or(false);
+    let extra = v
+        .pointer("/extra_usage/is_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let soft_labels = windows
         .iter()
         .filter(|w| extra || !matches!(w.label.as_str(), "5h" | "7d"))
         .map(|w| w.label.clone())
         .collect();
-    Ok(ProviderData { windows, soft_labels, ..Default::default() })
+    Ok(ProviderData {
+        windows,
+        soft_labels,
+        ..Default::default()
+    })
 }
 
 pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
@@ -89,9 +101,13 @@ mod tests {
         assert_eq!(compute_level(&d), QuotaLevel::Low);
 
         let blocking = json!({"five_hour": {"utilization": 100.0}});
-        assert_eq!(compute_level(&parse(&blocking, 0).unwrap()), QuotaLevel::Exhausted);
+        assert_eq!(
+            compute_level(&parse(&blocking, 0).unwrap()),
+            QuotaLevel::Exhausted
+        );
 
-        let extra = json!({"five_hour": {"utilization": 100.0}, "extra_usage": {"is_enabled": true}});
+        let extra =
+            json!({"five_hour": {"utilization": 100.0}, "extra_usage": {"is_enabled": true}});
         assert_eq!(compute_level(&parse(&extra, 0).unwrap()), QuotaLevel::Low);
     }
 

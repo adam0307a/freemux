@@ -2,6 +2,7 @@
 name = "freemux"
 version = "0.4.4"
 edition = "2024"
+rust-version = "1.89"
 description = "Single-binary Rust MCP server, CLI, and TUI orchestrator — turn Antigravity, Claude Desktop, or Codex into a manager IDE that offloads routine work to external coding agents and saves premium credits"
 license = "MIT"
 repository = "https://github.com/adam0307a/freemux"
@@ -46,3 +47,8 @@ ruzstd = "0.9"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

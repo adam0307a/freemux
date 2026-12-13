@@ -23,11 +23,8 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let resolved = resolve_cli(BackendKind::Codex.binary_candidates())
         .ok_or_else(|| anyhow!("CLI for backend 'codex' not found on PATH"))?;
 
-    let (image_files, other_files): (Vec<String>, Vec<String>) = req
-        .files
-        .iter()
-        .cloned()
-        .partition(|f| is_image_path(f));
+    let (image_files, other_files): (Vec<String>, Vec<String>) =
+        req.files.iter().cloned().partition(|f| is_image_path(f));
     let formatted_prompt =
         format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &other_files);
 
@@ -152,9 +149,10 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedCodexOutput {
             Some("item.completed") => {
                 if let Some(item) = val.get("item")
                     && item.get("type").and_then(Value::as_str) == Some("agent_message")
-                        && let Some(t) = item.get("text").and_then(Value::as_str) {
-                            messages.push(t.to_string());
-                        }
+                    && let Some(t) = item.get("text").and_then(Value::as_str)
+                {
+                    messages.push(t.to_string());
+                }
             }
             Some("error") => {
                 if let Some(msg) = val.get("message").and_then(Value::as_str) {

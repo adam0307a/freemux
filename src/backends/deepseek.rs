@@ -312,6 +312,7 @@ fn needs_electron_run_as_node(cmd: &ResolvedCommand) -> bool {
 
 /// Return the active DeepSeek Harness model configured in `headless` or `desktop` profile patches,
 /// used as a helpful placeholder hint in the TUI `Model` field.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub fn detect_active_model_label() -> Option<String> {
     let dsh_home = std::env::var_os("DSH_HOME")
         .map(PathBuf::from)
@@ -323,6 +324,7 @@ pub fn detect_active_model_label() -> Option<String> {
 }
 
 /// Pure helper extracting the active model label from headless/desktop Cordis patches.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub fn detect_active_model_from_patches(
     desktop_patch: Option<&str>,
     headless_patch: Option<&str>,
@@ -421,11 +423,8 @@ pub fn build_model_patch_yaml(
             .filter(|(id, _)| id == "llm-pi-ai")
             .flat_map(|(_, block)| extract_pi_ai_providers(block))
             .collect::<Vec<_>>();
-        let (provider, model) = split_provider_and_model(
-            model_spec,
-            inherited_provider.as_deref(),
-            &custom_providers,
-        );
+        let (provider, model) =
+            split_provider_and_model(model_spec, inherited_provider.as_deref(), &custom_providers);
         let mut entry = String::from(
             "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n",
         );
@@ -539,7 +538,9 @@ fn split_provider_and_model(
     if let Some((prefix, rest)) = spec.split_once('/')
         && !prefix.is_empty()
         && !rest.is_empty()
-        && (KNOWN_PROVIDERS.iter().any(|p| p.eq_ignore_ascii_case(prefix))
+        && (KNOWN_PROVIDERS
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(prefix))
             || custom_providers
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(prefix)))
@@ -680,16 +681,25 @@ mod tests {
         assert!(ro.windows(2).any(|w| w == ["--profile", "headless"]));
         assert!(ro.windows(2).any(|w| w == ["--patch", "C:/tmp/patch.yml"]));
         assert!(ro.contains(&"--json".to_string()));
-        assert!(ro.windows(2).any(|w| w == ["--permission-mode", "read-only"]));
+        assert!(
+            ro.windows(2)
+                .any(|w| w == ["--permission-mode", "read-only"])
+        );
         assert!(ro.windows(2).any(|w| w == ["--approval-policy", "never"]));
         assert!(ro.windows(2).any(|w| w == ["--session-id", "session-123"]));
         assert!(ro.last().unwrap().contains("[Attached Files / Images]"));
 
         let safe = build_deepseek_args(&sample_req(PermissionMode::SafeEdit), None);
-        assert!(safe.windows(2).any(|w| w == ["--permission-mode", "workspace-write"]));
+        assert!(
+            safe.windows(2)
+                .any(|w| w == ["--permission-mode", "workspace-write"])
+        );
 
         let yolo = build_deepseek_args(&sample_req(PermissionMode::Yolo), None);
-        assert!(yolo.windows(2).any(|w| w == ["--permission-mode", "danger-full-access"]));
+        assert!(
+            yolo.windows(2)
+                .any(|w| w == ["--permission-mode", "danger-full-access"])
+        );
     }
 
     #[test]

@@ -215,8 +215,8 @@ impl FreemuxThread {
         };
         self.turns.push(turn.clone());
 
-        let dir =
-            write_threads_dir().ok_or_else(|| anyhow::anyhow!("Could not resolve home directory"))?;
+        let dir = write_threads_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not resolve home directory"))?;
         self.append_turn_to_dir(&dir, &turn)
     }
 
@@ -477,9 +477,7 @@ pub fn render_with_claude(
             }
             tail_indices.reverse();
             out.push_str(first);
-            let omitted = formatted
-                .len()
-                .saturating_sub(1 + tail_indices.len());
+            let omitted = formatted.len().saturating_sub(1 + tail_indices.len());
             if omitted > 0 {
                 out.push_str(&format!(
                     "\n*... ({omitted} middle turn(s) omitted to stay within context budget) ...*\n\n"
@@ -635,7 +633,9 @@ mod tests {
             backend: "opencode".to_string(),
             model: Some("opencode/big-pickle".to_string()),
             status: "success".to_string(),
-            prompt: redact_secrets("Use key sk-or-v1-1234567890abcdef1234567890abcdef to check auth"),
+            prompt: redact_secrets(
+                "Use key sk-or-v1-1234567890abcdef1234567890abcdef to check auth",
+            ),
             result: "Auth lives in src/auth.rs".to_string(),
         };
         thread.title = first_line_title(&turn1.prompt);
@@ -727,7 +727,10 @@ mod tests {
         for mode in MemoryMode::ALL {
             assert_eq!(MemoryMode::from_slug(mode.slug()), Some(mode));
         }
-        assert_eq!(MemoryMode::from_slug("project\n"), Some(MemoryMode::ThreadAndProject));
+        assert_eq!(
+            MemoryMode::from_slug("project\n"),
+            Some(MemoryMode::ThreadAndProject)
+        );
         assert_eq!(MemoryMode::from_slug("bogus"), None);
     }
 
@@ -748,7 +751,10 @@ mod tests {
             result: "world".to_string(),
         });
 
-        assert_eq!(estimate_memory_bytes(&thread, dir.path(), MemoryMode::Off), 0);
+        assert_eq!(
+            estimate_memory_bytes(&thread, dir.path(), MemoryMode::Off),
+            0
+        );
         let t_only = estimate_memory_bytes(&thread, dir.path(), MemoryMode::Thread);
         assert!(t_only > 10);
         let t_proj = estimate_memory_bytes(&thread, dir.path(), MemoryMode::ThreadAndProject);
@@ -769,7 +775,9 @@ mod tests {
 
         let md_before_turn =
             render_memory_markdown(&thread, None, MemoryMode::Thread).expect("rendered");
-        assert!(md_before_turn.contains("## Imported IDE Session (Antigravity · 0e27640e · Chat only)"));
+        assert!(
+            md_before_turn.contains("## Imported IDE Session (Antigravity · 0e27640e · Chat only)")
+        );
         assert!(md_before_turn.contains("[REDACTED]"));
         assert!(estimate_memory_bytes(&thread, dir.path(), MemoryMode::Thread) > 20);
 
@@ -795,7 +803,10 @@ mod tests {
         thread.persist_base_session_to_dir(dir.path()).unwrap();
 
         let reloaded = FreemuxThread::load_from_file(&file).unwrap();
-        let base = reloaded.base_session.as_ref().expect("base_session persisted");
+        let base = reloaded
+            .base_session
+            .as_ref()
+            .expect("base_session persisted");
         assert_eq!(base.mode_label, "Full trace");
         assert_eq!(reloaded.turns.len(), 1);
 
@@ -938,9 +949,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .flatten()
-                .any(|e| {
-                    fs::read_to_string(e.path()).is_ok_and(|text| text.contains(&marker))
-                });
+                .any(|e| fs::read_to_string(e.path()).is_ok_and(|text| text.contains(&marker)));
             assert!(!leaked, "record_turn wrote into the real threads dir");
         }
     }

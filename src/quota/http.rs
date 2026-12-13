@@ -25,7 +25,11 @@ fn map_err(err: ureq::Error) -> FetchError {
 
 /// Redirects are disabled, so a 3xx arrives as a plain response: report it as an HTTP error.
 fn check_redirect(code: u16) -> Result<(), FetchError> {
-    if (300..400).contains(&code) { Err(FetchError::Http(code)) } else { Ok(()) }
+    if (300..400).contains(&code) {
+        Err(FetchError::Http(code))
+    } else {
+        Ok(())
+    }
 }
 
 pub fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, FetchError> {
@@ -35,7 +39,9 @@ pub fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, FetchError
     }
     let mut resp = req.call().map_err(map_err)?;
     check_redirect(resp.status().as_u16())?;
-    resp.body_mut().read_json::<Value>().map_err(|_| FetchError::Format)
+    resp.body_mut()
+        .read_json::<Value>()
+        .map_err(|_| FetchError::Format)
 }
 
 /// POST a JSON body and read a JSON answer (Connect RPC style endpoints).
@@ -46,7 +52,9 @@ pub fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Va
     }
     let mut resp = req.send_json(body).map_err(map_err)?;
     check_redirect(resp.status().as_u16())?;
-    resp.body_mut().read_json::<Value>().map_err(|_| FetchError::Format)
+    resp.body_mut()
+        .read_json::<Value>()
+        .map_err(|_| FetchError::Format)
 }
 
 #[cfg(test)]
@@ -55,8 +63,14 @@ mod tests {
 
     #[test]
     fn maps_auth_failures_to_token_expired() {
-        assert_eq!(map_err(ureq::Error::StatusCode(401)), FetchError::TokenExpired);
-        assert_eq!(map_err(ureq::Error::StatusCode(403)), FetchError::TokenExpired);
+        assert_eq!(
+            map_err(ureq::Error::StatusCode(401)),
+            FetchError::TokenExpired
+        );
+        assert_eq!(
+            map_err(ureq::Error::StatusCode(403)),
+            FetchError::TokenExpired
+        );
         assert_eq!(map_err(ureq::Error::StatusCode(500)), FetchError::Http(500));
     }
 

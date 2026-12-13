@@ -11,6 +11,10 @@ use crate::backends::{BackendKind, PermissionMode};
 #[serde(default)]
 pub struct AppConfig {
     pub defaults: DefaultsConfig,
+    #[serde(default, skip_serializing_if = "McpConfig::is_default")]
+    pub mcp: McpConfig,
+    #[serde(default, skip_serializing_if = "QuotaConfig::is_default")]
+    pub quota: QuotaConfig,
     pub agents: BTreeMap<String, AgentRoleConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pipelines: BTreeMap<String, PipelineConfig>,
@@ -100,6 +104,54 @@ impl Default for DefaultsConfig {
     }
 }
 
+/// Guardrails enforced on incoming MCP tool calls (`freemux serve`).
+/// Does not restrict local CLI or TUI runs started directly by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Highest permission mode MCP callers may request (`read-only`, `safe-edit`, or `yolo`).
+    pub max_permission: PermissionMode,
+    /// Whether MCP callers may pass custom `verify` shell commands (configured `[defaults] verify`
+    /// and named `[pipelines.<name>]` step `verify` remain allowed when `false`).
+    pub allow_verify: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            max_permission: PermissionMode::SafeEdit,
+            allow_verify: true,
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Controls live quota/usage lookups (`F1 Backends`, `freemux doctor`, `freemux serve`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuotaConfig {
+    /// Set to `false` to disable external quota network calls and CLI usage probes.
+    /// Can also be disabled per process with `FREEMUX_NO_QUOTA=1`.
+    pub enabled: bool,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl QuotaConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Definition of a reusable named agent role.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRoleConfig {
@@ -179,10 +231,7 @@ impl AppConfig {
                 prompt_path.clone()
             };
             let content = std::fs::read_to_string(&resolved).with_context(|| {
-                format!(
-                    "Failed to read agent prompt_file: {}",
-                    resolved.display()
-                )
+                format!("Failed to read agent prompt_file: {}", resolved.display())
             })?;
             return Ok(Some(content));
         }
@@ -344,5 +393,50 @@ prompt = "Fix: {{prev}}"
     fn default_config_disables_timeout() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.defaults.timeout_sec, 0);
+    }
+
+    #[test]
+    fn mcp_config_defaults_and_parses_overrides() {
+        let def = AppConfig::default();
+        assert_eq!(def.mcp.max_permission, PermissionMode::SafeEdit);
+        assert!(def.mcp.allow_verify);
+        let serialized = toml::to_string(&def).unwrap();
+        assert!(
+            !serialized.contains("[mcp]"),
+            "unexpected [mcp]:\n{serialized}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("freemux.toml");
+        std::fs::write(
+            &toml_path,
+            "[mcp]\nmax_permission = \"read-only\"\nallow_verify = false\n",
+        )
+        .unwrap();
+        let restricted = AppConfig::load(Some(&toml_path)).unwrap();
+        assert_eq!(restricted.mcp.max_permission, PermissionMode::ReadOnly);
+        assert!(!restricted.mcp.allow_verify);
+
+        std::fs::write(&toml_path, "[mcp]\nmax_permission = \"yolo\"\n").unwrap();
+        let permissive = AppConfig::load(Some(&toml_path)).unwrap();
+        assert_eq!(permissive.mcp.max_permission, PermissionMode::Yolo);
+        assert!(permissive.mcp.allow_verify);
+    }
+
+    #[test]
+    fn quota_config_defaults_and_parses_disable() {
+        let def = AppConfig::default();
+        assert!(def.quota.enabled);
+        let serialized = toml::to_string(&def).unwrap();
+        assert!(
+            !serialized.contains("[quota]"),
+            "unexpected [quota]:\n{serialized}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("freemux.toml");
+        std::fs::write(&toml_path, "[quota]\nenabled = false\n").unwrap();
+        let disabled = AppConfig::load(Some(&toml_path)).unwrap();
+        assert!(!disabled.quota.enabled);
     }
 }

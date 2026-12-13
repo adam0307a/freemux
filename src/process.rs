@@ -58,6 +58,9 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -87,10 +90,11 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
     // and cancellation checks responsive without racing the process handle.
     let exit_code = loop {
         if let Some(rx) = cancel.as_ref()
-            && *rx.borrow() {
-                cancelled = true;
-                break None;
-            }
+            && *rx.borrow()
+        {
+            cancelled = true;
+            break None;
+        }
         if let Some(deadline) = deadline
             && tokio::time::Instant::now() >= deadline
         {
@@ -198,7 +202,51 @@ pub(crate) async fn terminate_process_tree(child: &mut tokio::process::Child, pi
             .status()
             .await;
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    if let Some(pid_val) = pid
+        && pid_val > 0
+    {
+        let pgid = format!("-{pid_val}");
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
+        {
+            let status = Command::new("kill")
+                .args(["-KILL", "--", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            if !matches!(status, Ok(s) if s.success()) {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pgid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     let _ = pid;
 
     let _ = child.kill().await;
@@ -257,5 +305,50 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, Some(0));
         assert!(out.stdout.contains("ok"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_entire_process_tree_on_unix() {
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from("sh"),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args: vec!["-c".into(), "sleep 30 & echo $!; wait".into()],
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::from_millis(400),
+            max_output_bytes: 4096,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(out.timed_out);
+        assert!(
+            out.elapsed_ms < 5000,
+            "grandchild kept pipe open too long: {}ms",
+            out.elapsed_ms
+        );
+        let child_pid: u32 = out
+            .stdout
+            .lines()
+            .next()
+            .expect("missing grandchild pid")
+            .trim()
+            .parse()
+            .expect("invalid grandchild pid");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "grandchild process {child_pid} survived timeout");
     }
 }

@@ -66,7 +66,11 @@ pub fn parse(text: &str, period: &str) -> Result<ProviderData, FetchError> {
     by_model.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     by_model.truncate(TOP_MODELS);
     Ok(ProviderData {
-        usage: Some(MessageUsage { period: period.to_string(), total, by_model }),
+        usage: Some(MessageUsage {
+            period: period.to_string(),
+            total,
+            by_model,
+        }),
         ..Default::default()
     })
 }
@@ -77,7 +81,14 @@ pub async fn fetch() -> Result<ProviderData, FetchError> {
     let mut c = tokio::process::Command::new(&cmd.program);
     c.args(&cmd.prefix_args)
         // `--models` without a number lists every model, so the total covers all of them.
-        .args(["stats", "--days", &DAYS.to_string(), "--tools", "0", "--models"])
+        .args([
+            "stats",
+            "--days",
+            &DAYS.to_string(),
+            "--tools",
+            "0",
+            "--models",
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -131,7 +142,10 @@ mod tests {
         assert_eq!(u.total, 3);
         assert_eq!(
             u.by_model,
-            vec![("opencode/big-pickle".to_string(), 2), ("opencode/deepseek-v4.1-flash-free".to_string(), 1)]
+            vec![
+                ("opencode/big-pickle".to_string(), 2),
+                ("opencode/deepseek-v4.1-flash-free".to_string(), 1)
+            ]
         );
     }
 
@@ -147,13 +161,17 @@ mod tests {
 
     #[test]
     fn total_counts_every_model_but_lists_the_top_three() {
-        let mut text = String::from("│Messages   99 │
+        let mut text = String::from(
+            "│Messages   99 │
 │ MODEL USAGE │
-");
+",
+        );
         for i in 1..=7u64 {
-            text.push_str(&format!("│ p/m{i} │
+            text.push_str(&format!(
+                "│ p/m{i} │
 │  Messages   {i} │
-"));
+"
+            ));
         }
         let u = parse(&text, "7d").unwrap().usage.unwrap();
         assert_eq!(u.total, 28);
@@ -163,6 +181,9 @@ mod tests {
 
     #[test]
     fn noise_is_a_format_error() {
-        assert_eq!(parse("Error: database is locked", "7d").unwrap_err(), FetchError::Format);
+        assert_eq!(
+            parse("Error: database is locked", "7d").unwrap_err(),
+            FetchError::Format
+        );
     }
 }

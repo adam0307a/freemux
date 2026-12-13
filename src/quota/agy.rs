@@ -39,8 +39,16 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         let short = group_short(group.get("name").and_then(Value::as_str).unwrap_or("agy"));
         let mut read = false;
         let mut full = false;
-        for bucket in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
-            let window = bucket.get("window").and_then(Value::as_str).unwrap_or("limit");
+        for bucket in group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let window = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("limit");
             let used_percent = bucket
                 .get("remaining_fraction")
                 .and_then(Value::as_f64)
@@ -115,7 +123,12 @@ mod tests {
         let labels: Vec<&str> = d.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["gemini weekly", "gemini 5h", "claude/gpt weekly", "claude/gpt 5h"]
+            [
+                "gemini weekly",
+                "gemini 5h",
+                "claude/gpt weekly",
+                "claude/gpt 5h"
+            ]
         );
         let w = &d.windows[0];
         assert!((w.used_percent.unwrap() - 97.04).abs() < 0.01);
@@ -163,7 +176,10 @@ mod tests {
 
     #[test]
     fn missing_data_or_groups_is_error() {
-        assert_eq!(parse(&json!({"status":"SUCCESS"}), 0).unwrap_err(), FetchError::Unsupported);
+        assert_eq!(
+            parse(&json!({"status":"SUCCESS"}), 0).unwrap_err(),
+            FetchError::Unsupported
+        );
         assert_eq!(parse(&usage(json!([])), 0).unwrap_err(), FetchError::Format);
     }
 }

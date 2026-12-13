@@ -6,13 +6,11 @@ use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::backends::opencode_bridge::{FinalTurn, ServeBridge, server_auth_env, watch_questions};
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
 };
 use crate::config::home_dir;
-use crate::backends::opencode_bridge::{
-    FinalTurn, ServeBridge, server_auth_env, watch_questions,
-};
 use crate::process::{ProcessEvent, ProcessOutput, SpawnSpec, run_process};
 use crate::resolver::{ResolvedCommand, resolve_cli};
 
@@ -101,10 +99,7 @@ fn tail_args(req: &RunRequest, args: &mut Vec<String>) {
 type BackendEnv = (Vec<(String, String)>, Option<TempDirGuard>);
 
 /// Environment for the process that owns the agent's state (`run` or `serve`).
-fn backend_env(
-    req: &RunRequest,
-    allow_question: bool,
-) -> Result<BackendEnv> {
+fn backend_env(req: &RunRequest, allow_question: bool) -> Result<BackendEnv> {
     let mut env = vec![
         ("PWD".to_string(), req.cwd.to_string_lossy().into_owned()),
         (
@@ -205,7 +200,12 @@ async fn run_attached(
         .await
         .ok()
         .and_then(Result::ok);
-    Ok(build_result(req, Some(bridge.session_id.clone()), output, final_turn))
+    Ok(build_result(
+        req,
+        Some(bridge.session_id.clone()),
+        output,
+        final_turn,
+    ))
 }
 
 fn build_result(
@@ -335,9 +335,10 @@ fn prepare_isolated_opencode_env(env: &mut Vec<(String, String)>) -> Result<Opti
 
 fn default_xdg_dir(env_key: &str, relative_home: &str) -> Option<PathBuf> {
     if let Some(val) = std::env::var_os(env_key)
-        && !val.is_empty() {
-            return Some(PathBuf::from(val));
-        }
+        && !val.is_empty()
+    {
+        return Some(PathBuf::from(val));
+    }
     let home = home_dir()?;
     let mut path = home;
     for seg in relative_home.split('/') {
@@ -461,7 +462,9 @@ mod tests {
         let answerer = tokio::spawn(async move {
             let ask = qrx.recv().await.expect("agent asked nothing");
             let n = ask.questions.len();
-            let _ = ask.reply.send(QuestionReply::Answers(vec![vec!["Rust".into()]; n]));
+            let _ = ask
+                .reply
+                .send(QuestionReply::Answers(vec![vec!["Rust".into()]; n]));
             n
         });
         let req = RunRequest {

@@ -1,0 +1,817 @@
+use super::backends::*;
+use super::run::*;
+use super::widgets::*;
+use super::*;
+
+#[test]
+fn long_activity_entry_wraps_to_at_most_three_rows() {
+    assert_eq!(activity_rows("kısa  satır", 20), vec!["kısa  satır"]);
+    assert_eq!(
+        activity_rows("aaaa bbbb cccc", 10),
+        vec!["aaaa", "  bbbb", "  cccc"]
+    );
+    let rows = activity_rows(&"uzun ".repeat(40), 12);
+    assert_eq!(rows.len(), ACTIVITY_MAX_ROWS);
+    assert!(rows[2].ends_with('…'), "{rows:?}");
+    assert!(rows.iter().all(|r| r.chars().count() <= 12), "{rows:?}");
+}
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use tokio::sync::mpsc;
+
+use crate::backends::{BackendKind, RunResult};
+use crate::config::AppConfig;
+use crate::tui::app::RunEvent;
+
+fn test_app() -> App {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    App::new(AppConfig::default(), tx)
+}
+
+fn render(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn run_form_widens_on_a_wide_terminal() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    let value = "E:/a/folder/whose/name/is/long/enough/END";
+    app.cwd = TextInput::new(value);
+    assert!(render(&mut app, 160, 45).contains(value));
+    assert!(
+        !render(&mut app, 80, 45).contains(value),
+        "narrow stays narrow"
+    );
+}
+
+#[test]
+fn both_memory_modes_read_the_same_and_project_only_adds_sources() {
+    let base = Some("+Chat only".to_string());
+    assert_eq!(
+        memory_label("thread", Vec::new(), base.clone(), 0, 37_478),
+        "thread +Chat only · 36.6 KB"
+    );
+    assert_eq!(
+        memory_label("proj", vec!["+Claude memory".to_string()], base, 0, 38_298),
+        "proj +Claude memory · +Chat only · 37.4 KB"
+    );
+    assert_eq!(
+        memory_label("thread", Vec::new(), None, 0, 0),
+        "thread new · cross-CLI"
+    );
+}
+
+fn question_app() -> App {
+    use crate::question::{QuestionAsk, QuestionOption, QuestionPrompt};
+    let mut app = test_app();
+    let opt = |l: &str, d: &str| QuestionOption {
+        label: l.into(),
+        description: d.into(),
+    };
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.question = Some(crate::tui::question::QuestionPanel::new(QuestionAsk {
+        backend: BackendKind::Opencode,
+        questions: vec![
+            QuestionPrompt {
+                question: "En sevdiğin programlama dili hangisi?".into(),
+                header: "Programlama Dili".into(),
+                options: vec![
+                    opt("Python", "Veri bilimi, otomasyon"),
+                    opt("Rust", "Performans ve bellek güvenliği"),
+                ],
+                multiple: false,
+                custom: true,
+            },
+            QuestionPrompt {
+                question: "Görev?".into(),
+                header: "Görev".into(),
+                options: vec![opt("Test", "")],
+                multiple: false,
+                custom: true,
+            },
+        ],
+        reply: tx,
+    }));
+    app
+}
+
+fn rows(text: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(width)
+        .map(|c| c.iter().collect::<String>().trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn question_panel_shows_tabs_options_and_hints() {
+    let mut app = question_app();
+    let text = render(&mut app, 100, 30);
+    let screen = rows(&text, 100).join(
+        "
+",
+    );
+    println!("{screen}");
+    assert!(screen.contains("Programlama Dili"));
+    assert!(screen.contains("Confirm"));
+    assert!(screen.contains("En sevdiğin programlama dili hangisi?"));
+    assert!(screen.contains("1. Python"));
+    assert!(screen.contains("Performans ve bellek güvenliği"));
+    assert!(screen.contains("3. Type your own answer"));
+    assert!(screen.contains("enter confirm"));
+    assert!(screen.contains("esc dismiss"));
+}
+
+#[test]
+fn run_form_explains_the_selected_permission() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.backend_idx = 1; // opencode
+    let screen = rows(&render(&mut app, 120, 36), 120).join("\n");
+    assert!(screen.contains("reads only"), "{screen}");
+
+    app.perm_idx = 2; // safe-edit
+    let screen = rows(&render(&mut app, 120, 36), 120).join("\n");
+    assert!(screen.contains("edits + commands"), "{screen}");
+}
+
+fn running_app(tip_idx: usize) -> App {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.tip_idx = tip_idx;
+    app.active = Some(crate::tui::app::ActiveRun {
+        label: "opencode".to_string(),
+        backend: BackendKind::Opencode,
+        prompt: "do it".to_string(),
+        started: std::time::Instant::now(),
+        cancel_requested: false,
+    });
+    app
+}
+
+#[test]
+fn activity_shows_the_picked_tip() {
+    for i in [0, 1, TIPS.len() - 1] {
+        let screen = render(&mut running_app(i), 120, 36);
+        assert!(screen.contains(&format!("Tip: {}", TIPS[i])));
+    }
+}
+
+#[test]
+fn tips_stay_readable_on_a_narrow_terminal() {
+    for (i, tip) in TIPS.iter().enumerate() {
+        let screen = render(&mut running_app(i), 80, 24);
+        let last_word = tip.split_whitespace().last().unwrap();
+        assert!(screen.contains("Tip: "), "{tip}");
+        assert!(screen.contains(last_word), "cut off: {tip}");
+    }
+}
+
+#[test]
+fn no_tip_when_idle_or_when_the_panel_is_too_short() {
+    let mut idle = test_app();
+    idle.tab = Tab::Run;
+    assert!(!render(&mut idle, 120, 36).contains("Tip: "));
+    assert!(!render(&mut running_app(1), 80, 12).contains("Tip: "));
+}
+
+#[test]
+fn welcome_screen_states_the_real_cli_count() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    let screen = render(&mut app, 140, 40);
+    let expected = format!("on {} CLIs", BackendKind::all().len());
+    assert!(screen.contains(&expected), "{screen}");
+}
+
+#[test]
+fn question_panel_survives_tiny_terminals() {
+    for (w, h) in [(20, 5), (30, 8), (40, 10), (24, 7)] {
+        let mut app = question_app();
+        let _ = render(&mut app, w, h);
+    }
+}
+
+#[test]
+fn backends_tab_shows_quota_column_and_detail() {
+    let mut app = test_app();
+    app.tab = Tab::Backends;
+    let idx = app
+        .backends
+        .iter()
+        .position(|b| b.backend == BackendKind::Claude)
+        .unwrap();
+    app.backend_sel = idx;
+    app.backends[idx].available = true;
+    let mut status =
+        crate::quota::QuotaStatus::unknown("oauth/usage", None, Some(crate::quota::now_unix()));
+    status.level = crate::quota::QuotaLevel::Ok;
+    status.windows.push(crate::quota::QuotaWindow {
+        label: "5h".into(),
+        used_percent: Some(62.0),
+        resets_at_unix: None,
+    });
+    app.apply_quota(BackendKind::Claude, status);
+    let text = render(&mut app, 140, 40);
+    assert!(text.contains("QUOTA"));
+    assert!(text.contains("62%"));
+
+    let detail: String = backend_detail_lines(&app)
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect();
+    assert!(detail.contains("62% used"));
+    assert!(detail.contains("oauth/usage"));
+    assert!(detail.contains("capabilities"));
+    assert!(detail.contains("raw-attach"));
+
+    let codex_idx = app
+        .backends
+        .iter()
+        .position(|b| b.backend == BackendKind::Codex)
+        .unwrap();
+    app.backend_sel = codex_idx;
+    let codex_detail: String = backend_detail_lines(&app)
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+        .collect();
+    assert!(codex_detail.contains("images(-i)"));
+}
+
+#[test]
+fn backends_list_scrolls_to_selection_and_marks_hidden_rows() {
+    let mut app = test_app();
+    app.tab = Tab::Backends;
+    let last = app.backends.len() - 1;
+    let last_name = app.backends[last].backend.as_str().to_string();
+
+    app.backend_sel = 0;
+    let top = render(&mut app, 120, 26);
+    assert!(
+        top.contains("more"),
+        "short terminal must flag hidden rows:
+{top}"
+    );
+    assert!(top.contains('↓'));
+
+    app.backend_sel = last;
+    let bottom = render(&mut app, 120, 26);
+    assert!(
+        bottom.contains(&format!("● {last_name}")) || bottom.contains(&format!("○ {last_name}")),
+        "selected last row must be scrolled into view:
+{bottom}"
+    );
+    assert!(bottom.contains('↑'));
+
+    let tall = render(&mut app, 120, 60);
+    assert!(
+        !tall.contains(" more "),
+        "no indicator when every row fits:
+{tall}"
+    );
+}
+
+#[test]
+fn renders_every_tab() {
+    let mut app = test_app();
+    for tab in Tab::all() {
+        app.tab = *tab;
+        let text = render(&mut app, 120, 40);
+        assert!(text.contains(tab.title()), "missing title for {tab:?}");
+    }
+}
+
+#[test]
+fn run_tab_shows_form_and_panes() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    let text = render(&mut app, 120, 40);
+    for needle in [
+        "Role",
+        "Backend",
+        "Model",
+        "Permission",
+        "Cwd",
+        "Files",
+        "Session",
+        "Prompt",
+        "Activity",
+        "Result",
+    ] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+}
+
+#[test]
+fn finished_run_renders_result_and_history() {
+    let mut app = test_app();
+    let result = RunResult {
+        status: "success".to_string(),
+        backend: BackendKind::Opencode,
+        agent: None,
+        model: Some("opencode/big-pickle".to_string()),
+        result: "all good".to_string(),
+        session_id: Some("ses_1".to_string()),
+        exit_code: Some(0),
+        execution_time_ms: 1500,
+        stderr_excerpt: None,
+        fallback_from: None,
+        attempted_backends: Vec::new(),
+        worktree: None,
+    };
+    app.handle_run_event(RunEvent::Finished(Ok(result)));
+
+    app.tab = Tab::Run;
+    let text = render(&mut app, 120, 40);
+    assert!(text.contains("all good"));
+    assert!(text.contains("ses_1"));
+
+    app.tab = Tab::History;
+    let text = render(&mut app, 120, 40);
+    assert!(text.contains("all good"));
+    assert!(text.contains("success"));
+}
+
+#[test]
+fn role_editor_renders_all_fields() {
+    let mut app = test_app();
+    app.open_new_role();
+    app.tab = Tab::Roles;
+    let text = render(&mut app, 120, 40);
+    for needle in [
+        "New role",
+        "Name",
+        "Description",
+        "Backend",
+        "Model",
+        "CLI agent",
+        "Variant",
+        "Permission",
+        "Timeout",
+        "Isolate state",
+        "Prompt file",
+        "System prompt",
+    ] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+}
+
+#[test]
+fn small_terminal_does_not_panic() {
+    let mut app = test_app();
+    for tab in Tab::all() {
+        app.tab = *tab;
+        render(&mut app, 40, 12);
+    }
+}
+
+#[test]
+fn pixel_logo_renders_two_tone_half_blocks() {
+    set_active_theme(ThemeKind::TokyoNight);
+    let lines = render_freemux_logo(th().bg_canvas);
+    assert_eq!(lines.len(), 3);
+    let joined: String = lines
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(joined.contains('█'));
+    assert!(joined.contains('▀') || joined.contains('▄'));
+}
+
+#[test]
+fn all_themes_render_cleanly_and_backends_pad() {
+    let mut app = test_app();
+    app.tab = Tab::Backends;
+    let backends_text = render(&mut app, 120, 40);
+    assert!(
+        backends_text.contains("opencode   "),
+        "backend column should be padded"
+    );
+    assert!(!backends_text.contains("opencodeready"));
+
+    for &theme in &ThemeKind::ALL {
+        app.theme = theme;
+        for &tab in Tab::all() {
+            app.tab = tab;
+            let text = render(&mut app, 120, 40);
+            assert!(
+                text.contains(theme.display_name()),
+                "missing theme label for {theme:?}"
+            );
+            assert!(text.contains(tab.title()), "missing title for {tab:?}");
+        }
+    }
+}
+
+#[test]
+fn template_picker_and_import_modal_render() {
+    let mut app = test_app();
+    app.tab = Tab::Roles;
+    app.open_template_picker();
+    let text = render(&mut app, 120, 40);
+    assert!(text.contains("Built-in Role Templates"));
+    assert!(text.contains("reviewer"));
+    assert!(text.contains("security-auditor"));
+
+    app.open_import_modal();
+    let text = render(&mut app, 120, 40);
+    assert!(text.contains("Import Roles from Markdown"));
+    assert!(text.contains("Path (.md/dir)"));
+}
+
+#[test]
+fn skill_modal_renders_targets_and_preview() {
+    let mut app = test_app();
+    app.tab = Tab::Backends;
+    app.skill_targets = vec![crate::skills::SkillTargetInfo {
+        target: crate::skills::SkillTargetKind::Opencode,
+        id: "opencode",
+        label: "OpenCode",
+        detected: true,
+        status: crate::skills::SkillInstallStatus::Installed,
+        skill_path: std::path::PathBuf::from("C:/tmp/opencode/skills/freemux/SKILL.md"),
+    }];
+    app.open_skill_modal();
+    let text = render(&mut app, 120, 40);
+    assert!(text.contains("freemux Skill Manager"));
+    assert!(text.contains("OpenCode"));
+    assert!(text.contains("SKILL.md Preview"));
+}
+
+#[test]
+fn session_picker_shows_scanning_animation_while_loading() {
+    let mut app = test_app();
+    app.session_picker = Some(crate::tui::app::SessionPicker::loading(None, 1));
+    let first = render(&mut app, 130, 40);
+    assert!(
+        first.contains("Scanning local IDE sessions"),
+        "missing loader: {first}"
+    );
+    assert!(
+        first.contains("scanning…"),
+        "missing header spinner: {first}"
+    );
+
+    // The spinner frame and sweeping bar advance with the UI tick.
+    app.on_tick();
+    let second = render(&mut app, 130, 40);
+    assert_ne!(first, second, "loading view should animate between ticks");
+
+    app.session_picker.as_mut().unwrap().finish_loading();
+    let done = render(&mut app, 130, 40);
+    assert!(!done.contains("Scanning local IDE sessions"));
+    assert!(done.contains("No local IDE sessions found"));
+}
+
+#[test]
+fn session_picker_shows_arrived_sessions_while_still_scanning() {
+    let mut app = test_app();
+    let mut picker = crate::tui::app::SessionPicker::loading(None, 1);
+    picker.add_sessions(vec![picker_session(IdeKind::Kilo, "bb22")]);
+    app.session_picker = Some(picker);
+    let text = render(&mut app, 150, 40);
+    assert!(text.contains("[KLO]"), "{text}");
+    assert!(
+        text.contains("(1/1)") && text.contains("scanning…"),
+        "{text}"
+    );
+    assert!(!text.contains("Scanning local IDE sessions"), "{text}");
+
+    // A source filter with nothing yet shows the loader, not "no sessions".
+    let picker = app.session_picker.as_mut().unwrap();
+    picker.filter = Some(IdeKind::Codex);
+    picker.rebuild_filtered();
+    let text = render(&mut app, 150, 40);
+    assert!(text.contains("Scanning local IDE sessions"), "{text}");
+    assert!(!text.contains("No local IDE sessions found"), "{text}");
+}
+
+fn picker_session(ide: IdeKind, id: &str) -> crate::sessions::IdeSession {
+    crate::sessions::IdeSession {
+        ide,
+        id: id.to_string(),
+        short_id: id.to_string(),
+        title: format!("title {id}"),
+        cwd: None,
+        source_path: std::path::PathBuf::from("C:/tmp/none.jsonl"),
+        modified_unix: u64::MAX / 2,
+        size_bytes: 10,
+    }
+}
+
+fn project_picker_app() -> App {
+    let in_folder = |id: &str, cwd: Option<&str>| crate::sessions::IdeSession {
+        cwd: cwd.map(str::to_string),
+        ..picker_session(IdeKind::Claude, id)
+    };
+    let mut app = test_app();
+    app.session_picker = Some(crate::tui::app::SessionPicker::from_sessions(
+        None,
+        vec![
+            in_folder("aa11", Some("E:/work/shop")),
+            in_folder("bb22", Some("E:/work/agentmux")),
+            in_folder("cc33", None),
+        ],
+    ));
+    app
+}
+
+#[test]
+fn session_picker_heads_each_project_and_the_time_view_names_it_on_the_row() {
+    let mut app = project_picker_app();
+    let text = render(&mut app, 150, 40);
+    for name in ["shop", "agentmux", "No project"] {
+        assert!(
+            text.lines().any(|l| l.contains(&format!(" {name} ─"))),
+            "no heading for {name}: {text}"
+        );
+    }
+    assert!(
+        text.contains("View (F4)") && text.contains("Recent Sessions · shop"),
+        "{text}"
+    );
+
+    app.session_picker.as_mut().unwrap().toggle_grouping();
+    let text = render(&mut app, 150, 40);
+    assert!(!text.contains(" shop ─"), "{text}");
+    for (title, name) in [("title aa11", "shop"), ("title bb22", "agentmux")] {
+        // The left half of the line is the list; the right half is the preview.
+        let row = text.lines().find(|l| l.contains(title)).unwrap();
+        assert!(row.contains("[CLD]") && row.contains(name), "{row}");
+    }
+}
+
+#[test]
+fn clicking_a_project_heading_keeps_the_selection_and_a_row_below_it_selects() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut app = project_picker_app();
+    render(&mut app, 150, 40);
+    let rect = app.hits.session_list.expect("session list hit box");
+    let click = |app: &mut App, line: u16| {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y + line,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    let selected = |app: &App| {
+        app.session_picker
+            .as_ref()
+            .unwrap()
+            .selected_session()
+            .unwrap()
+            .id
+            .clone()
+    };
+    // Lines: shop, aa11, agentmux, bb22, No project, cc33.
+    click(&mut app, 3);
+    assert_eq!(selected(&app), "bb22");
+    click(&mut app, 4);
+    assert_eq!(selected(&app), "bb22");
+    click(&mut app, 1);
+    assert_eq!(selected(&app), "aa11");
+}
+
+#[test]
+fn session_picker_filter_row_shows_only_sources_with_sessions() {
+    let mut app = test_app();
+    app.session_picker = Some(crate::tui::app::SessionPicker::from_sessions(
+        None,
+        vec![
+            picker_session(IdeKind::Opencode, "aa11"),
+            picker_session(IdeKind::Kilo, "bb22"),
+        ],
+    ));
+    let text = render(&mut app, 150, 40);
+    let filter = text.lines().find(|l| l.contains("Filter (F2")).unwrap();
+    assert!(
+        filter.contains("All") && filter.contains("OpenCode") && filter.contains("Kilo"),
+        "{filter}"
+    );
+    assert!(
+        !filter.contains("Antigravity") && !filter.contains("Cline"),
+        "{filter}"
+    );
+    assert!(text.contains("[OPC]") && text.contains("[KLO]"), "{text}");
+    assert!(
+        text.contains("Mode (F3)") && text.contains("(2/2)"),
+        "{text}"
+    );
+    assert!(text.contains("Full history"), "{text}");
+}
+
+#[test]
+fn session_picker_mode_row_keeps_every_choice_on_a_narrow_terminal() {
+    let mut app = test_app();
+    app.session_picker = Some(crate::tui::app::SessionPicker::from_sessions(
+        None,
+        vec![picker_session(IdeKind::Kilo, "bb22")],
+    ));
+    let text = render(&mut app, 80, 30);
+    for choice in [
+        "Chat only",
+        "Full trace",
+        "Full history",
+        "By project",
+        "By time",
+    ] {
+        assert!(text.contains(choice), "{choice} is cut off: {text}");
+    }
+}
+
+#[test]
+fn session_picker_scrolls_the_filter_row_to_the_active_source() {
+    let mut app = test_app();
+    let all = IdeKind::all()
+        .iter()
+        .enumerate()
+        .map(|(i, &ide)| picker_session(ide, &format!("s{i}")))
+        .collect();
+    app.session_picker = Some(crate::tui::app::SessionPicker::from_sessions(
+        Some(IdeKind::Deepseek),
+        all,
+    ));
+    let text = render(&mut app, 100, 40);
+    let filter = text.lines().find(|l| l.contains("Filter (F2")).unwrap();
+    assert!(
+        filter.contains("DeepSeek"),
+        "active source scrolled out of view: {filter}"
+    );
+    assert!(
+        filter.contains('‹'),
+        "no marker for the hidden sources: {filter}"
+    );
+}
+
+#[test]
+fn session_picker_and_ide_ctx_show_kb_and_token_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw_path = dir.path().join("sess.jsonl");
+    let raw_line = r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"Check auth.rs carefully"}}"#;
+    std::fs::write(&raw_path, format!("{raw_line}\n")).unwrap();
+
+    let mut app = test_app();
+    let sess = crate::sessions::IdeSession {
+        ide: IdeKind::Claude,
+        id: "abcd1234".to_string(),
+        short_id: "abcd1234".to_string(),
+        title: "Auth review".to_string(),
+        cwd: None,
+        source_path: raw_path,
+        modified_unix: u64::MAX / 2,
+        size_bytes: 24_576,
+    };
+    app.session_picker = Some(crate::tui::app::SessionPicker::from_sessions(
+        None,
+        vec![sess],
+    ));
+    let picker_text = render(&mut app, 130, 40);
+    assert!(
+        picker_text.contains("24.0 KB"),
+        "missing list size: {picker_text}"
+    );
+    assert!(
+        picker_text.contains("raw 24.0 KB"),
+        "missing preview raw size: {picker_text}"
+    );
+    assert!(
+        picker_text.contains("tok)"),
+        "missing approx token count: {picker_text}"
+    );
+
+    app.session_picker = None;
+    app.tab = Tab::Run;
+    app.ide_context = Some(crate::tui::app::AttachedIdeContext {
+        ide_label: "Claude".to_string(),
+        short_id: "abcd1234".to_string(),
+        title: "Auth review".to_string(),
+        mode_label: "Chat only".to_string(),
+        context_path: std::path::PathBuf::from("C:/tmp/ctx.md"),
+        size_bytes: 8_192,
+    });
+    let run_text = render(&mut app, 130, 40);
+    assert!(
+        run_text.contains("8.0 KB"),
+        "missing IDE Ctx KB: {run_text}"
+    );
+    assert!(
+        run_text.contains("~2.0k tok"),
+        "missing IDE Ctx tok: {run_text}"
+    );
+}
+
+#[test]
+fn mouse_drag_selects_within_pane_and_auto_copies_on_release() {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.activity.push(crate::tui::app::ActivityLine {
+        kind: ActivityKind::Text,
+        text: "Turkish ok: şğüöçıİ hello world".to_string(),
+    });
+    let _ = render(&mut app, 130, 40);
+
+    let act_outer = app.hits.activity.expect("activity pane rect");
+    let start_x = act_outer.x + 1;
+    let start_y = act_outer.y + 1;
+    let end_x = act_outer.x + 28;
+    let end_y = act_outer.y + 2; // cross pane boundary downwards to verify clamping
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: start_x,
+        row: start_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: end_x,
+        row: end_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: end_x,
+        row: end_y,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    let copied = app
+        .last_copied_text
+        .as_ref()
+        .expect("selection should auto-copy on mouse release");
+    assert!(copied.contains("Turkish ok: şğüöçıİ"), "copied={copied}");
+    assert!(
+        !copied.contains('│') && !copied.contains('─'),
+        "borders leaked: {copied}"
+    );
+    assert!(app.status.as_ref().unwrap().text.contains("Copied"));
+
+    // Any keypress clears the active highlight cleanly.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.selection.is_none());
+}
+
+#[test]
+fn transparency_unpaints_the_background_only() {
+    let mut app = App::new(
+        AppConfig::default(),
+        tokio::sync::mpsc::unbounded_channel().0,
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    let mut corners = |app: &mut App| {
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        [buf[(119, 0)].bg, buf[(0, 1)].bg, buf[(119, 39)].bg]
+    };
+
+    assert!(!corners(&mut app).contains(&Color::Reset));
+    app.handle_key(crossterm::event::KeyEvent::from(
+        crossterm::event::KeyCode::F(10),
+    ));
+    assert_eq!(app.transparency, 10);
+    assert_eq!(corners(&mut app), [Color::Reset; 3]);
+}
+
+#[test]
+fn header_advertises_the_transparency_key_with_its_level() {
+    let mut app = App::new(
+        AppConfig::default(),
+        tokio::sync::mpsc::unbounded_channel().0,
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+    app.transparency = 30;
+    for tab in Tab::all() {
+        app.tab = *tab;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let header: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header.contains("F10 transparency 30%"), "{header}");
+    }
+}
+
+#[test]
+fn theme_modal_renders_all_themes_and_preview() {
+    let mut app = test_app();
+    app.open_theme_modal();
+    let text = render(&mut app, 130, 40);
+    assert!(text.contains("Theme Picker (22 themes)"));
+    assert!(text.contains("Tokyo Night"));
+    assert!(text.contains("Dracula Vivid"));
+    assert!(text.contains("Matrix Phosphor"));
+    assert!(text.contains("Live Preview"));
+}

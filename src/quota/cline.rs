@@ -18,9 +18,15 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         return Err(FetchError::Format);
     }
     let data = v.get("data").unwrap_or(v);
-    let micros = data.get("balance").and_then(Value::as_f64).ok_or(FetchError::Format)?;
+    let micros = data
+        .get("balance")
+        .and_then(Value::as_f64)
+        .ok_or(FetchError::Format)?;
     Ok(ProviderData {
-        balance: Some(Balance { amount: micros / MICROS_PER_USD, currency: "USD".to_string() }),
+        balance: Some(Balance {
+            amount: micros / MICROS_PER_USD,
+            currency: "USD".to_string(),
+        }),
         ..Default::default()
     })
 }
@@ -28,8 +34,17 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
 pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let auth = creds::cline_auth(home, now)?;
     let bearer = format!("Bearer {}", auth.access_token);
-    let url = format!("{API}/api/v1/users/{}/balance", encode_path_segment(&auth.account_id));
-    let v = http::get_json(&url, &[("Authorization", bearer.as_str()), ("User-Agent", "freemux")])?;
+    let url = format!(
+        "{API}/api/v1/users/{}/balance",
+        encode_path_segment(&auth.account_id)
+    );
+    let v = http::get_json(
+        &url,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("User-Agent", "freemux"),
+        ],
+    )?;
     parse(&v, now)
 }
 
@@ -53,7 +68,11 @@ mod tests {
 
     #[test]
     fn parses_micro_dollar_balance() {
-        let d = parse(&json!({"success": true, "data": {"userId": "usr-1", "balance": 9831}}), 0).unwrap();
+        let d = parse(
+            &json!({"success": true, "data": {"userId": "usr-1", "balance": 9831}}),
+            0,
+        )
+        .unwrap();
         let b = d.balance.unwrap();
         assert!((b.amount - 0.009831).abs() < 1e-12);
         assert_eq!(b.currency, "USD");
@@ -62,8 +81,14 @@ mod tests {
 
     #[test]
     fn rejects_failed_or_unknown_shapes() {
-        assert_eq!(parse(&json!({"success": false, "error": "x"}), 0).unwrap_err(), FetchError::Format);
-        assert_eq!(parse(&json!({"success": true, "data": {}}), 0).unwrap_err(), FetchError::Format);
+        assert_eq!(
+            parse(&json!({"success": false, "error": "x"}), 0).unwrap_err(),
+            FetchError::Format
+        );
+        assert_eq!(
+            parse(&json!({"success": true, "data": {}}), 0).unwrap_err(),
+            FetchError::Format
+        );
     }
 
     #[test]

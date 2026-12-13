@@ -82,9 +82,10 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
     // opencode / kilo wrap payloads in `part`.
     if let Some(part) = val.get("part") {
         if let Some(text) = part.get("text").and_then(Value::as_str)
-            && !text.trim().is_empty() {
-                return Some((ActivityKind::Text, truncate(text.trim())));
-            }
+            && !text.trim().is_empty()
+        {
+            return Some((ActivityKind::Text, truncate(text.trim())));
+        }
         if let Some(tool) = part.get("tool").and_then(Value::as_str) {
             let state = part.get("state");
             let status = state
@@ -172,9 +173,10 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
             let role = val.get("role").and_then(Value::as_str).unwrap_or("");
             if role == "assistant"
                 && let Some(content) = val.get("content").and_then(Value::as_str)
-                    && !content.trim().is_empty() {
-                        return Some((ActivityKind::Text, truncate(content.trim())));
-                    }
+                && !content.trim().is_empty()
+            {
+                return Some((ActivityKind::Text, truncate(content.trim())));
+            }
             Some((ActivityKind::Info, format!("message ({role})")))
         }
         "assistant" => {
@@ -213,7 +215,10 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
             }
         }
         "result" => {
-            let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let is_error = val
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let text = val.get("result").and_then(Value::as_str).unwrap_or("");
             let kind = if is_error {
                 ActivityKind::Error
@@ -255,10 +260,7 @@ fn summarize_cline_agent_event(val: &Value) -> Option<(ActivityKind, String)> {
         "content_start" => {
             let ct = ev.get("contentType").and_then(Value::as_str).unwrap_or("");
             if ct == "tool" {
-                let tool = ev
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                let tool = ev.get("toolName").and_then(Value::as_str).unwrap_or("tool");
                 let hint = ev
                     .get("input")
                     .map(cline_tool_input_hint)
@@ -538,10 +540,9 @@ mod tests {
         assert_eq!(kind, ActivityKind::Tool);
         assert_eq!(text, "tool: read [completed] src/main.rs");
 
-        let (kind, text) = summarize_stdout_line(
-            r#"{"type":"error","error":{"data":{"message":"Invalid key"}}}"#,
-        )
-        .unwrap();
+        let (kind, text) =
+            summarize_stdout_line(r#"{"type":"error","error":{"data":{"message":"Invalid key"}}}"#)
+                .unwrap();
         assert_eq!(kind, ActivityKind::Error);
         assert_eq!(text, "error: Invalid key");
     }
@@ -555,10 +556,9 @@ mod tests {
         assert_eq!(kind, ActivityKind::Text);
         assert_eq!(text, "draft");
 
-        let (kind, text) = summarize_stdout_line(
-            r#"{"type":"message","role":"assistant","content":"hello"}"#,
-        )
-        .unwrap();
+        let (kind, text) =
+            summarize_stdout_line(r#"{"type":"message","role":"assistant","content":"hello"}"#)
+                .unwrap();
         assert_eq!(kind, ActivityKind::Text);
         assert_eq!(text, "hello");
 
@@ -622,8 +622,10 @@ mod tests {
         assert_eq!(text, "tool: read Cargo.toml");
 
         assert!(
-            summarize_stdout_line(r#"{"type":"tool_result","callId":"call-1","status":"completed"}"#)
-                .is_none()
+            summarize_stdout_line(
+                r#"{"type":"tool_result","callId":"call-1","status":"completed"}"#
+            )
+            .is_none()
         );
 
         let (kind, text) = summarize_stdout_line(r#"{"type":"text","text":"0.1.0"}"#).unwrap();
@@ -668,8 +670,7 @@ mod tests {
         assert_eq!(kind, ActivityKind::Thinking);
         assert_eq!(text, "checking tests");
 
-        let (kind, text) =
-            summarize_stdout_line(r#"{"type":"thinking","text":"hmm"}"#).unwrap();
+        let (kind, text) = summarize_stdout_line(r#"{"type":"thinking","text":"hmm"}"#).unwrap();
         assert_eq!(kind, ActivityKind::Thinking);
         assert_eq!(text, "hmm");
         assert!(summarize_stdout_line(r#"{"type":"thinking"}"#).is_none());

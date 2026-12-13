@@ -5,7 +5,10 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::broadcast;
 
-use super::{FetchError, ProviderData, QuotaLevel, QuotaStatus, QuotaWindow, cli_name, compute_exhausted_until, compute_level, effective_level};
+use super::{
+    FetchError, ProviderData, QuotaLevel, QuotaStatus, QuotaWindow, cli_name,
+    compute_exhausted_until, compute_level, effective_level,
+};
 use crate::backends::BackendKind;
 
 /// How long a rate-limit error locks a backend out when no reset time is known.
@@ -37,10 +40,14 @@ impl Default for QuotaStore {
 impl QuotaStore {
     pub fn new() -> Self {
         let (tx, _rx) = broadcast::channel(64);
-        Self { entries: Mutex::new(HashMap::new()), tx }
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            tx,
+        }
     }
 
     /// Every status change is broadcast here (the TUI forwards it to its event loop).
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub fn subscribe(&self) -> broadcast::Receiver<(BackendKind, QuotaStatus)> {
         self.tx.subscribe()
     }
@@ -60,12 +67,17 @@ impl QuotaStore {
         let status = {
             let mut map = self.lock();
             let e = map.entry(backend).or_default();
-            e.marked_until = Some(reset_at.filter(|t| *t > now).unwrap_or(now + DEFAULT_MARK_SECS));
+            e.marked_until = Some(
+                reset_at
+                    .filter(|t| *t > now)
+                    .unwrap_or(now + DEFAULT_MARK_SECS),
+            );
             view(e, now)
         };
         let _ = self.tx.send((backend, status));
     }
 
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub fn clear_marks(&self) {
         for e in self.lock().values_mut() {
             e.marked_until = None;
@@ -99,14 +111,23 @@ impl QuotaStore {
                 Err(err) => {
                     let reason = err.reason(cli_name(backend));
                     match e.fetched.take() {
-                        Some(prev) if !prev.windows.is_empty() || prev.balance.is_some() || prev.usage.is_some() => {
+                        Some(prev)
+                            if !prev.windows.is_empty()
+                                || prev.balance.is_some()
+                                || prev.usage.is_some() =>
+                        {
                             // A failed fetch must never keep a backend blocked.
                             let level = if prev.level == QuotaLevel::Exhausted {
                                 QuotaLevel::Unknown
                             } else {
                                 prev.level
                             };
-                            QuotaStatus { level, stale: true, error: Some(reason), ..prev }
+                            QuotaStatus {
+                                level,
+                                stale: true,
+                                error: Some(reason),
+                                ..prev
+                            }
                         }
                         _ => QuotaStatus::unknown(source, Some(reason), Some(now)),
                     }
@@ -152,12 +173,19 @@ impl QuotaStore {
 
 /// The status a reader sees: fetched data + today's counter + an active mark.
 fn view(e: &Entry, now: i64) -> QuotaStatus {
-    let mut s = e.fetched.clone().unwrap_or_else(|| QuotaStatus::unknown("local", None, None));
+    let mut s = e
+        .fetched
+        .clone()
+        .unwrap_or_else(|| QuotaStatus::unknown("local", None, None));
     s.level = effective_level(&s, now);
     if s.level != QuotaLevel::Exhausted {
         s.exhausted_until = None;
     }
-    s.runs_today = if e.runs_day == now.div_euclid(86_400) { e.runs } else { 0 };
+    s.runs_today = if e.runs_day == now.div_euclid(86_400) {
+        e.runs
+    } else {
+        0
+    };
     if let Some(until) = e.marked_until.filter(|u| *u > now) {
         // Blocked until the later of the active fetched block and the mark.
         s.exhausted_until = Some(s.exhausted_until.map_or(until, |f| f.max(until)));
@@ -183,7 +211,11 @@ mod tests {
 
     fn ok_data(pct: f64) -> ProviderData {
         ProviderData {
-            windows: vec![QuotaWindow { label: "5h".into(), used_percent: Some(pct), resets_at_unix: None }],
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: Some(pct),
+                resets_at_unix: None,
+            }],
             ..Default::default()
         }
     }
@@ -194,10 +226,28 @@ mod tests {
         assert!(store.current(BackendKind::Claude, NOW).is_none());
         store.record_run(BackendKind::Claude, NOW);
         store.record_run(BackendKind::Claude, NOW + 10);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 10).unwrap().runs_today, 2);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 86_400).unwrap().runs_today, 0);
+        assert_eq!(
+            store
+                .current(BackendKind::Claude, NOW + 10)
+                .unwrap()
+                .runs_today,
+            2
+        );
+        assert_eq!(
+            store
+                .current(BackendKind::Claude, NOW + 86_400)
+                .unwrap()
+                .runs_today,
+            0
+        );
         store.record_run(BackendKind::Claude, NOW + 86_400);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 86_400).unwrap().runs_today, 1);
+        assert_eq!(
+            store
+                .current(BackendKind::Claude, NOW + 86_400)
+                .unwrap()
+                .runs_today,
+            1
+        );
     }
 
     #[test]
@@ -208,10 +258,13 @@ mod tests {
         assert_eq!(s.level, QuotaLevel::Exhausted);
         assert_eq!(s.windows[0].resets_at_unix, Some(NOW + DEFAULT_MARK_SECS));
 
-        let after_fetch = store.apply_fetch(BackendKind::Codex, "wham/usage", Ok(ok_data(30.0)), NOW + 5);
+        let after_fetch =
+            store.apply_fetch(BackendKind::Codex, "wham/usage", Ok(ok_data(30.0)), NOW + 5);
         assert_eq!(after_fetch.level, QuotaLevel::Exhausted);
 
-        let later = store.current(BackendKind::Codex, NOW + DEFAULT_MARK_SECS + 1).unwrap();
+        let later = store
+            .current(BackendKind::Codex, NOW + DEFAULT_MARK_SECS + 1)
+            .unwrap();
         assert_eq!(later.level, QuotaLevel::Ok);
     }
 
@@ -220,14 +273,22 @@ mod tests {
         let store = QuotaStore::new();
         store.mark_exhausted(BackendKind::Codex, Some(NOW + 3600), NOW);
         store.clear_marks();
-        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Unknown);
+        assert_eq!(
+            store.current(BackendKind::Codex, NOW).unwrap().level,
+            QuotaLevel::Unknown
+        );
     }
 
     #[test]
     fn error_keeps_previous_data_as_stale() {
         let store = QuotaStore::new();
         store.apply_fetch(BackendKind::Claude, "oauth/usage", Ok(ok_data(62.0)), NOW);
-        let s = store.apply_fetch(BackendKind::Claude, "oauth/usage", Err(FetchError::Network), NOW + 60);
+        let s = store.apply_fetch(
+            BackendKind::Claude,
+            "oauth/usage",
+            Err(FetchError::Network),
+            NOW + 60,
+        );
         assert!(s.stale);
         assert_eq!(s.windows[0].used_percent, Some(62.0));
         assert_eq!(s.error.as_deref(), Some("network error or timeout"));
@@ -236,16 +297,30 @@ mod tests {
     #[test]
     fn error_without_previous_data_is_unknown_with_reason() {
         let store = QuotaStore::new();
-        let s = store.apply_fetch(BackendKind::Claude, "oauth/usage", Err(FetchError::TokenExpired), NOW);
+        let s = store.apply_fetch(
+            BackendKind::Claude,
+            "oauth/usage",
+            Err(FetchError::TokenExpired),
+            NOW,
+        );
         assert_eq!(s.level, QuotaLevel::Unknown);
-        assert_eq!(s.error.as_deref(), Some("token expired — refreshes on next `claude` run"));
+        assert_eq!(
+            s.error.as_deref(),
+            Some("token expired — refreshes on next `claude` run")
+        );
     }
 
     #[test]
     fn balance_fetch_and_refresh_age() {
         let store = QuotaStore::new();
         assert!(store.needs_refresh(BackendKind::Kilo, NOW, 60));
-        let data = ProviderData { balance: Some(Balance { amount: 4.2, currency: "USD".into() }), ..Default::default() };
+        let data = ProviderData {
+            balance: Some(Balance {
+                amount: 4.2,
+                currency: "USD".into(),
+            }),
+            ..Default::default()
+        };
         store.apply_fetch(BackendKind::Kilo, "profile/balance", Ok(data), NOW);
         assert!(!store.needs_refresh(BackendKind::Kilo, NOW + 59, 60));
         assert!(store.needs_refresh(BackendKind::Kilo, NOW + 60, 60));
@@ -255,7 +330,12 @@ mod tests {
     fn failed_refresh_still_backs_off() {
         let store = QuotaStore::new();
         store.apply_fetch(BackendKind::Claude, "oauth/usage", Ok(ok_data(10.0)), NOW);
-        let s = store.apply_fetch(BackendKind::Claude, "oauth/usage", Err(FetchError::Network), NOW + 120);
+        let s = store.apply_fetch(
+            BackendKind::Claude,
+            "oauth/usage",
+            Err(FetchError::Network),
+            NOW + 120,
+        );
         assert_eq!(s.fetched_at, Some(NOW));
         assert!(s.stale);
         assert!(!store.needs_refresh(BackendKind::Claude, NOW + 130, 60));
@@ -264,7 +344,11 @@ mod tests {
 
     fn exhausted_data(reset: Option<i64>) -> ProviderData {
         ProviderData {
-            windows: vec![QuotaWindow { label: "5h".into(), used_percent: Some(100.0), resets_at_unix: reset }],
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: Some(100.0),
+                resets_at_unix: reset,
+            }],
             ..Default::default()
         }
     }
@@ -272,15 +356,31 @@ mod tests {
     #[test]
     fn exhausted_with_passed_reset_is_not_exhausted() {
         let store = QuotaStore::new();
-        store.apply_fetch(BackendKind::Claude, "x", Ok(exhausted_data(Some(NOW + 600))), NOW);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 599).unwrap().level, QuotaLevel::Exhausted);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 600).unwrap().level, QuotaLevel::Unknown);
+        store.apply_fetch(
+            BackendKind::Claude,
+            "x",
+            Ok(exhausted_data(Some(NOW + 600))),
+            NOW,
+        );
+        assert_eq!(
+            store.current(BackendKind::Claude, NOW + 599).unwrap().level,
+            QuotaLevel::Exhausted
+        );
+        assert_eq!(
+            store.current(BackendKind::Claude, NOW + 600).unwrap().level,
+            QuotaLevel::Unknown
+        );
     }
 
     #[test]
     fn exhausted_then_fetch_error_is_not_exhausted() {
         let store = QuotaStore::new();
-        store.apply_fetch(BackendKind::Claude, "x", Ok(exhausted_data(Some(NOW + 3600))), NOW);
+        store.apply_fetch(
+            BackendKind::Claude,
+            "x",
+            Ok(exhausted_data(Some(NOW + 3600))),
+            NOW,
+        );
         let s = store.apply_fetch(BackendKind::Claude, "x", Err(FetchError::Network), NOW + 10);
         assert!(s.stale);
         assert_eq!(s.windows[0].used_percent, Some(100.0));
@@ -291,52 +391,92 @@ mod tests {
     fn exhausted_without_reset_time_expires_after_900s() {
         let store = QuotaStore::new();
         store.apply_fetch(BackendKind::Claude, "x", Ok(exhausted_data(None)), NOW);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 899).unwrap().level, QuotaLevel::Exhausted);
-        assert_eq!(store.current(BackendKind::Claude, NOW + 900).unwrap().level, QuotaLevel::Unknown);
+        assert_eq!(
+            store.current(BackendKind::Claude, NOW + 899).unwrap().level,
+            QuotaLevel::Exhausted
+        );
+        assert_eq!(
+            store.current(BackendKind::Claude, NOW + 900).unwrap().level,
+            QuotaLevel::Unknown
+        );
     }
 
     fn w(label: &str, pct: f64, reset: Option<i64>) -> QuotaWindow {
-        QuotaWindow { label: label.into(), used_percent: Some(pct), resets_at_unix: reset }
+        QuotaWindow {
+            label: label.into(),
+            used_percent: Some(pct),
+            resets_at_unix: reset,
+        }
     }
 
     #[test]
     fn soft_window_does_not_extend_fetched_block() {
         let store = QuotaStore::new();
         let data = ProviderData {
-            windows: vec![w("5h", 100.0, Some(NOW + 3600)), w("7d opus", 100.0, Some(NOW + 5 * 86_400))],
+            windows: vec![
+                w("5h", 100.0, Some(NOW + 3600)),
+                w("7d opus", 100.0, Some(NOW + 5 * 86_400)),
+            ],
             soft_labels: vec!["7d opus".into()],
             ..Default::default()
         };
         let s = store.apply_fetch(BackendKind::Claude, "x", Ok(data), NOW);
         assert_eq!(s.level, QuotaLevel::Exhausted);
         assert_eq!(s.exhausted_until, Some(NOW + 3600));
-        assert_eq!(store.current(BackendKind::Claude, NOW + 3599).unwrap().level, QuotaLevel::Exhausted);
-        assert_ne!(store.current(BackendKind::Claude, NOW + 3601).unwrap().level, QuotaLevel::Exhausted);
+        assert_eq!(
+            store
+                .current(BackendKind::Claude, NOW + 3599)
+                .unwrap()
+                .level,
+            QuotaLevel::Exhausted
+        );
+        assert_ne!(
+            store
+                .current(BackendKind::Claude, NOW + 3601)
+                .unwrap()
+                .level,
+            QuotaLevel::Exhausted
+        );
     }
 
     #[test]
     fn exhaust_when_all_ends_at_earliest_bucket_reset() {
         let store = QuotaStore::new();
         let data = ProviderData {
-            windows: vec![w("a", 100.0, Some(NOW + 600)), w("b", 100.0, Some(NOW + 7200))],
+            windows: vec![
+                w("a", 100.0, Some(NOW + 600)),
+                w("b", 100.0, Some(NOW + 7200)),
+            ],
             exhaust_when_all: true,
             ..Default::default()
         };
         store.apply_fetch(BackendKind::Codex, "x", Ok(data), NOW);
-        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Exhausted);
-        assert_ne!(store.current(BackendKind::Codex, NOW + 601).unwrap().level, QuotaLevel::Exhausted);
+        assert_eq!(
+            store.current(BackendKind::Codex, NOW).unwrap().level,
+            QuotaLevel::Exhausted
+        );
+        assert_ne!(
+            store.current(BackendKind::Codex, NOW + 601).unwrap().level,
+            QuotaLevel::Exhausted
+        );
     }
 
     #[test]
     fn hard_windows_use_latest_reset_and_missing_reset_falls_back() {
         let store = QuotaStore::new();
         let data = ProviderData {
-            windows: vec![w("5h", 100.0, Some(NOW + 600)), w("7d", 100.0, Some(NOW + 7200))],
+            windows: vec![
+                w("5h", 100.0, Some(NOW + 600)),
+                w("7d", 100.0, Some(NOW + 7200)),
+            ],
             ..Default::default()
         };
         let s = store.apply_fetch(BackendKind::Codex, "x", Ok(data), NOW);
         assert_eq!(s.exhausted_until, Some(NOW + 7200));
-        let data = ProviderData { limit_reached: true, ..Default::default() };
+        let data = ProviderData {
+            limit_reached: true,
+            ..Default::default()
+        };
         let s = store.apply_fetch(BackendKind::Codex, "x", Ok(data), NOW);
         assert_eq!(s.exhausted_until, Some(NOW + 900));
     }
@@ -344,7 +484,12 @@ mod tests {
     #[test]
     fn hint_with_active_mark_shows_future_time_never_now() {
         let store = QuotaStore::new();
-        store.apply_fetch(BackendKind::Claude, "x", Ok(exhausted_data(Some(NOW + 600))), NOW);
+        store.apply_fetch(
+            BackendKind::Claude,
+            "x",
+            Ok(exhausted_data(Some(NOW + 600))),
+            NOW,
+        );
         store.mark_exhausted(BackendKind::Claude, Some(NOW + 3600), NOW);
         // Fetched block has expired, the mark is still active.
         let s = store.current(BackendKind::Claude, NOW + 700).unwrap();

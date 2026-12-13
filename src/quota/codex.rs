@@ -10,23 +10,33 @@ pub const SOURCE: &str = "wham/usage";
 const URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 fn window_label(secs: i64) -> String {
-    if secs >= 86_400 { format!("{}d", secs / 86_400) } else { format!("{}h", (secs / 3600).max(1)) }
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{}h", (secs / 3600).max(1))
+    }
 }
 
 pub fn parse(v: &Value, now: i64) -> Result<ProviderData, FetchError> {
-    let rl = v.get("rate_limit").filter(|r| r.is_object()).ok_or(FetchError::Format)?;
+    let rl = v
+        .get("rate_limit")
+        .filter(|r| r.is_object())
+        .ok_or(FetchError::Format)?;
     let mut windows = Vec::new();
     for (key, default_label) in [("primary_window", "5h"), ("secondary_window", "weekly")] {
-        let Some(w) = rl.get(key).filter(|w| w.is_object()) else { continue };
+        let Some(w) = rl.get(key).filter(|w| w.is_object()) else {
+            continue;
+        };
         let label = w
             .get("limit_window_seconds")
             .and_then(Value::as_i64)
             .map(window_label)
             .unwrap_or_else(|| default_label.to_string());
-        let reset = w
-            .get("reset_at")
-            .and_then(Value::as_i64)
-            .or_else(|| w.get("reset_after_seconds").and_then(Value::as_i64).map(|s| now + s));
+        let reset = w.get("reset_at").and_then(Value::as_i64).or_else(|| {
+            w.get("reset_after_seconds")
+                .and_then(Value::as_i64)
+                .map(|s| now + s)
+        });
         windows.push(QuotaWindow {
             label,
             used_percent: w.get("used_percent").and_then(Value::as_f64),
@@ -38,7 +48,10 @@ pub fn parse(v: &Value, now: i64) -> Result<ProviderData, FetchError> {
     }
     Ok(ProviderData {
         windows,
-        limit_reached: rl.get("limit_reached").and_then(Value::as_bool).unwrap_or(false),
+        limit_reached: rl
+            .get("limit_reached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         ..Default::default()
     })
 }
@@ -85,9 +98,16 @@ mod tests {
 
     #[test]
     fn limit_reached_flag_and_missing_shape() {
-        let v = json!({"rate_limit": {"limit_reached": true, "primary_window": {"used_percent": 99}}});
+        let v =
+            json!({"rate_limit": {"limit_reached": true, "primary_window": {"used_percent": 99}}});
         assert!(parse(&v, 0).unwrap().limit_reached);
-        assert_eq!(parse(&json!({"plan_type": "free"}), 0).unwrap_err(), FetchError::Format);
-        assert_eq!(parse(&json!({"rate_limit": {}}), 0).unwrap_err(), FetchError::Unsupported);
+        assert_eq!(
+            parse(&json!({"plan_type": "free"}), 0).unwrap_err(),
+            FetchError::Format
+        );
+        assert_eq!(
+            parse(&json!({"rate_limit": {}}), 0).unwrap_err(),
+            FetchError::Unsupported
+        );
     }
 }

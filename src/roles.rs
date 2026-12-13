@@ -200,7 +200,10 @@ pub fn sanitize_role_name(raw: &str) -> String {
         if c.is_ascii_alphanumeric() || c == '_' {
             out.push(c.to_ascii_lowercase());
             prev_dash = false;
-        } else if (c == '-' || c.is_whitespace() || c == '.' || c == '/') && !prev_dash && !out.is_empty() {
+        } else if (c == '-' || c.is_whitespace() || c == '.' || c == '/')
+            && !prev_dash
+            && !out.is_empty()
+        {
             out.push('-');
             prev_dash = true;
         }
@@ -230,10 +233,15 @@ pub fn normalize_import_path(raw: &str) -> PathBuf {
 }
 
 /// Load one or more Markdown roles from either a single `.md` file or a directory of `.md` files.
-pub fn load_roles_from_path(raw_path: &str, default_backend: BackendKind) -> Result<Vec<ImportedRole>> {
+pub fn load_roles_from_path(
+    raw_path: &str,
+    default_backend: BackendKind,
+) -> Result<Vec<ImportedRole>> {
     let path = normalize_import_path(raw_path);
     if path.as_os_str().is_empty() {
-        return Err(anyhow!("Enter a path to a .md file or a folder containing .md files."));
+        return Err(anyhow!(
+            "Enter a path to a .md file or a folder containing .md files."
+        ));
     }
     if !path.exists() {
         return Err(anyhow!("Path does not exist: {}", path.display()));
@@ -255,7 +263,10 @@ pub fn load_roles_from_path(raw_path: &str, default_backend: BackendKind) -> Res
         md_files.sort_by(|a, b| {
             a.file_name()
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
-                .cmp(&b.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                .cmp(
+                    &b.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase()),
+                )
         });
 
         // Skip README.md when other Markdown role files are present in the folder.
@@ -353,7 +364,11 @@ pub fn parse_markdown_role(
     let permission = frontmatter
         .get("permission")
         .and_then(|v| parse_permission(v))
-        .or_else(|| frontmatter.get("tools").and_then(|t| infer_permission_from_tools(t)));
+        .or_else(|| {
+            frontmatter
+                .get("tools")
+                .and_then(|t| infer_permission_from_tools(t))
+        });
 
     let timeout_sec = frontmatter
         .get("timeout_sec")
@@ -563,15 +578,19 @@ mod tests {
         let mut seen = BTreeMap::new();
         for tpl in &templates {
             assert!(!tpl.name.is_empty());
-            assert!(tpl
-                .name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            assert!(
+                tpl.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            );
             assert!(!tpl.description.is_empty());
             assert!(!tpl.system_prompt.is_empty());
             assert!(seen.insert(tpl.name, true).is_none());
         }
-        let qa = templates.iter().find(|t| t.name == "qa").expect("qa template");
+        let qa = templates
+            .iter()
+            .find(|t| t.name == "qa")
+            .expect("qa template");
         assert_eq!(qa.permission, PermissionMode::ReadOnly);
     }
 
@@ -590,11 +609,7 @@ timeout: 120
 
 Check authentication and authorization carefully.
 "#;
-        let parsed = parse_markdown_role(
-            Path::new("ignored.md"),
-            content,
-            BackendKind::Opencode,
-        );
+        let parsed = parse_markdown_role(Path::new("ignored.md"), content, BackendKind::Opencode);
         assert_eq!(parsed.name, "security-reviewer");
         assert!(parsed.explicit_backend);
         assert_eq!(parsed.role.backend, BackendKind::Kilo);
@@ -608,12 +623,14 @@ Check authentication and authorization carefully.
         );
         assert_eq!(parsed.role.permission, Some(PermissionMode::ReadOnly));
         assert_eq!(parsed.role.timeout_sec, Some(120));
-        assert!(parsed
-            .role
-            .system_prompt
-            .as_deref()
-            .unwrap()
-            .contains("Check authentication"));
+        assert!(
+            parsed
+                .role
+                .system_prompt
+                .as_deref()
+                .unwrap()
+                .contains("Check authentication")
+        );
     }
 
     #[test]
@@ -644,12 +661,14 @@ Do things.
             parsed.role.description.as_deref(),
             Some("Find edge cases and root causes quickly.")
         );
-        assert!(parsed
-            .role
-            .system_prompt
-            .as_deref()
-            .unwrap()
-            .starts_with("# Bug Hunter"));
+        assert!(
+            parsed
+                .role
+                .system_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("# Bug Hunter")
+        );
     }
 
     #[test]

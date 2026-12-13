@@ -41,6 +41,71 @@ pub enum BackendKind {
     Agy,
 }
 
+/// How attached `-f` / file paths reach a backend CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAttachMode {
+    /// Passed as native `-f` / `--file` CLI flags (`opencode`, `kilo`).
+    Native,
+    /// Raster images passed natively via `-i`; non-image paths inlined into the prompt (`codex`).
+    ImagesNative,
+    /// File paths formatted into `[Attached Files / Images]` inside the prompt.
+    PromptInline,
+}
+
+/// Formal capability matrix describing what each CLI backend supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BackendCapabilities {
+    pub streaming: bool,
+    pub session_resume: bool,
+    pub model_select: bool,
+    pub variant: bool,
+    pub cli_agent: bool,
+    pub file_attach: FileAttachMode,
+    pub permission_modes: bool,
+    pub worktree: bool,
+    pub questions: bool,
+    pub thinking_output: bool,
+    pub session_bridge: bool,
+    pub raw_session_attach: bool,
+    pub quota: bool,
+}
+
+impl BackendCapabilities {
+    /// Concise display tags shown in the TUI `F1 Backends` detail pane.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn summary_tags(&self) -> Vec<&'static str> {
+        let mut tags = Vec::new();
+        if self.streaming {
+            tags.push("stream");
+        }
+        if self.session_resume {
+            tags.push("resume");
+        }
+        if self.variant {
+            tags.push("variant");
+        }
+        if self.cli_agent {
+            tags.push("agent");
+        }
+        match self.file_attach {
+            FileAttachMode::Native => tags.push("files(-f)"),
+            FileAttachMode::ImagesNative => tags.push("images(-i)"),
+            FileAttachMode::PromptInline => {}
+        }
+        if self.questions {
+            tags.push("questions");
+        }
+        if self.thinking_output {
+            tags.push("thinking");
+        }
+        if self.raw_session_attach {
+            tags.push("raw-attach");
+        }
+        tags
+    }
+}
+
 impl BackendKind {
     /// All supported backends in display order.
     pub fn all() -> &'static [BackendKind] {
@@ -91,6 +156,147 @@ impl BackendKind {
             BackendKind::Agy => "agy",
         }
     }
+
+    /// Formal capability flags for this backend adapter, session parser, and quota provider.
+    pub const fn capabilities(self) -> BackendCapabilities {
+        match self {
+            BackendKind::Opencode | BackendKind::Kilo => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: true,
+                cli_agent: true,
+                file_attach: FileAttachMode::Native,
+                permission_modes: true,
+                worktree: true,
+                questions: true,
+                thinking_output: true,
+                session_bridge: true,
+                raw_session_attach: false,
+                quota: true,
+            },
+            BackendKind::Claude => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: false,
+                cli_agent: false,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: true,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+            BackendKind::Codex => BackendCapabilities {
+                streaming: true,
+                session_resume: false,
+                model_select: true,
+                variant: false,
+                cli_agent: false,
+                file_attach: FileAttachMode::ImagesNative,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: true,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+            BackendKind::Cline => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: true,
+                cli_agent: false,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: true,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+            BackendKind::Deepseek => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: false,
+                cli_agent: false,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: true,
+                session_bridge: true,
+                raw_session_attach: false,
+                quota: true,
+            },
+            BackendKind::Copilot => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: true,
+                cli_agent: true,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: false,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+            BackendKind::Devin => BackendCapabilities {
+                streaming: false,
+                session_resume: true,
+                model_select: true,
+                variant: false,
+                cli_agent: false,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: false,
+                session_bridge: true,
+                raw_session_attach: false,
+                quota: true,
+            },
+            BackendKind::Kiro => BackendCapabilities {
+                streaming: true,
+                session_resume: true,
+                model_select: true,
+                variant: true,
+                cli_agent: true,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: false,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+            BackendKind::Agy => BackendCapabilities {
+                streaming: false,
+                session_resume: true,
+                model_select: true,
+                variant: true,
+                cli_agent: true,
+                file_attach: FileAttachMode::PromptInline,
+                permission_modes: true,
+                worktree: true,
+                questions: false,
+                thinking_output: false,
+                session_bridge: true,
+                raw_session_attach: true,
+                quota: true,
+            },
+        }
+    }
 }
 
 impl fmt::Display for BackendKind {
@@ -113,14 +319,18 @@ impl FromStr for BackendKind {
             "copilot" | "copilot-cli" | "github-copilot" => Ok(BackendKind::Copilot),
             "devin" | "devin-cli" => Ok(BackendKind::Devin),
             "kiro" | "kiro-cli" => Ok(BackendKind::Kiro),
-            "agy" | "antigravity" | "antigravity-cli" | "agy-cli" | "gemini" | "gemini-cli" => Ok(BackendKind::Agy),
+            "agy" | "antigravity" | "antigravity-cli" | "agy-cli" | "gemini" | "gemini-cli" => {
+                Ok(BackendKind::Agy)
+            }
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
 }
 
 /// Permission level mapped to each backend's CLI/environment flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum, Default,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
     #[default]
@@ -210,6 +420,7 @@ pub struct BackendInfo {
     pub prefix_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_kind: Option<ResolutionKind>,
+    pub capabilities: BackendCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<crate::quota::QuotaStatus>,
 }
@@ -261,7 +472,11 @@ pub fn with_testing_instruction(prompt: &str) -> String {
 pub fn format_prompt(system_prompt: Option<&str>, prompt: &str) -> String {
     match system_prompt {
         Some(sys) if !sys.trim().is_empty() => {
-            format!("[System Context]\n{}\n\n[User Prompt]\n{}", sys.trim(), prompt)
+            format!(
+                "[System Context]\n{}\n\n[User Prompt]\n{}",
+                sys.trim(),
+                prompt
+            )
         }
         _ => prompt.to_string(),
     }
@@ -306,7 +521,10 @@ pub fn resolve_cli_or_install_dir(
         roots.push(home);
     }
 
-    let mut candidates: Vec<PathBuf> = std::env::var_os(env_var).map(PathBuf::from).into_iter().collect();
+    let mut candidates: Vec<PathBuf> = std::env::var_os(env_var)
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
     for root in &roots {
         for parts in install_paths {
             candidates.push(parts.iter().fold(root.clone(), |acc, part| acc.join(part)));
@@ -343,6 +561,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: Some(cmd.program.to_string_lossy().into_owned()),
                     prefix_args: cmd.prefix_args,
                     resolution_kind: Some(cmd.resolution_kind),
+                    capabilities: backend.capabilities(),
                     quota: crate::quota::STORE.current(backend, now),
                 },
                 None => BackendInfo {
@@ -351,6 +570,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: None,
                     prefix_args: Vec::new(),
                     resolution_kind: None,
+                    capabilities: backend.capabilities(),
                     quota: crate::quota::STORE.current(backend, now),
                 },
             }
@@ -387,8 +607,13 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     let wt_handle = if req.worktree {
         let handle = worktree::create_worktree(&req.cwd)?;
         if let Some(tx) = &req.events {
+            let suffix = if handle.dirty_snapshot {
+                " (includes uncommitted changes)"
+            } else {
+                ""
+            };
             let _ = tx.send(ProcessEvent::Stdout(format!(
-                "[worktree] isolated at {}\n",
+                "[worktree] isolated at {}{suffix}\n",
                 handle.worktree_dir.display()
             )));
         }
@@ -446,7 +671,11 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
 
         let outcome = execute_single_backend(attempt_req).await;
         let cancelled_run = req.cancel.as_ref().is_some_and(|c| *c.borrow());
-        let failure = if cancelled_run { None } else { run_failure_text(&outcome) };
+        let failure = if cancelled_run {
+            None
+        } else {
+            run_failure_text(&outcome)
+        };
         crate::quota::after_run(candidate, failure.as_deref());
         match outcome {
             Ok(res) if res.status == "success" => {
@@ -558,7 +787,10 @@ fn no_candidate_message(skipped: &[String]) -> String {
     if skipped.is_empty() {
         "no backend in the chain could be run".to_string()
     } else {
-        format!("every backend in the chain is out of quota: {}", skipped.join(", "))
+        format!(
+            "every backend in the chain is out of quota: {}",
+            skipped.join(", ")
+        )
     }
 }
 
@@ -600,7 +832,11 @@ async fn verify_with_retries<H: VerifyRetryHost>(host: &mut H, max_retries: u32)
 /// original prompt each time, so earlier failures never pile up, and it stays self-contained for
 /// backends that cannot resume a session.
 fn verify_retry_prompt(original: &str, failed: &worktree::VerifyResult) -> String {
-    let outcome = if failed.timed_out { "timed out" } else { "failed" };
+    let outcome = if failed.timed_out {
+        "timed out"
+    } else {
+        "failed"
+    };
     let exit = failed
         .exit_code
         .map(|code| format!(" (exit code {code})"))
@@ -674,7 +910,9 @@ impl VerifyRetryHost for WorktreeVerifyHost<'_> {
             .current(backend, now)
             .and_then(|s| crate::quota::exhausted_hint(&s, now))
         {
-            self.say(format!("[verify] {backend} exhausted ({hint}), not retrying\n"));
+            self.say(format!(
+                "[verify] {backend} exhausted ({hint}), not retrying\n"
+            ));
             return false;
         }
         self.say(format!(
@@ -693,7 +931,11 @@ impl VerifyRetryHost for WorktreeVerifyHost<'_> {
 
         let outcome = execute_single_backend(rerun_req).await;
         let cancelled = self.cancelled();
-        let failure = if cancelled { None } else { run_failure_text(&outcome) };
+        let failure = if cancelled {
+            None
+        } else {
+            run_failure_text(&outcome)
+        };
         crate::quota::after_run(backend, failure.as_deref());
         let mut next = match outcome {
             Ok(next) => next,
@@ -721,7 +963,9 @@ impl VerifyRetryHost for WorktreeVerifyHost<'_> {
                 return false;
             }
             Err(err) => {
-                self.say(format!("[worktree] warning: failed to collect diff: {err}\n"));
+                self.say(format!(
+                    "[worktree] warning: failed to collect diff: {err}\n"
+                ));
                 return false;
             }
         }
@@ -805,11 +1049,17 @@ mod tests {
 
     #[test]
     fn failure_text_only_for_failed_runs() {
-        assert_eq!(run_failure_text(&Ok(result_with("success", Some("429")))), None);
-        let text = run_failure_text(&Ok(result_with("error", Some("429 Too Many Requests")))).unwrap();
+        assert_eq!(
+            run_failure_text(&Ok(result_with("success", Some("429")))),
+            None
+        );
+        let text =
+            run_failure_text(&Ok(result_with("error", Some("429 Too Many Requests")))).unwrap();
         assert!(crate::quota::looks_rate_limited(&text));
         let err: Result<RunResult> = Err(anyhow::anyhow!("rate limit hit"));
-        assert!(crate::quota::looks_rate_limited(&run_failure_text(&err).unwrap()));
+        assert!(crate::quota::looks_rate_limited(
+            &run_failure_text(&err).unwrap()
+        ));
     }
 
     #[test]
@@ -817,7 +1067,10 @@ mod tests {
         let mut timeout = result_with("timeout", Some("rate limit"));
         timeout.result = "partial output: rate limit".to_string();
         assert_eq!(run_failure_text(&Ok(timeout)), None);
-        assert_eq!(run_failure_text(&Ok(result_with("cancelled", Some("429")))), None);
+        assert_eq!(
+            run_failure_text(&Ok(result_with("cancelled", Some("429")))),
+            None
+        );
 
         let mut error = result_with("error", Some("tool crashed"));
         error.result = "the API returned HTTP 429".to_string();
@@ -876,9 +1129,15 @@ mod tests {
 
     #[test]
     fn no_candidate_message_lists_skipped_backends() {
-        assert_eq!(no_candidate_message(&[]), "no backend in the chain could be run");
         assert_eq!(
-            no_candidate_message(&["claude (resets in 2h14m)".into(), "codex (resets in 41m)".into()]),
+            no_candidate_message(&[]),
+            "no backend in the chain could be run"
+        );
+        assert_eq!(
+            no_candidate_message(&[
+                "claude (resets in 2h14m)".into(),
+                "codex (resets in 41m)".into()
+            ]),
             "every backend in the chain is out of quota: claude (resets in 2h14m), codex (resets in 41m)"
         );
     }
@@ -942,7 +1201,11 @@ mod tests {
 
     impl VerifyRetryHost for FakeHost {
         async fn verify(&mut self) -> Option<worktree::VerifyResult> {
-            let next = self.checks.get(self.verifies as usize).copied().unwrap_or(Some(false));
+            let next = self
+                .checks
+                .get(self.verifies as usize)
+                .copied()
+                .unwrap_or(Some(false));
             self.verifies += 1;
             if self.unrunnable {
                 let mut v = verdict(false);
@@ -1017,5 +1280,53 @@ mod tests {
         verify_with_retries(&mut host, 3).await;
         assert_eq!(host.verifies, 1);
         assert!(host.reruns.is_empty());
+    }
+
+    #[test]
+    fn capability_matrix_matches_backend_contracts_and_serializes() {
+        for &backend in BackendKind::all() {
+            let caps = backend.capabilities();
+            assert!(caps.model_select, "{backend}");
+            assert!(caps.permission_modes, "{backend}");
+            assert!(caps.worktree, "{backend}");
+            assert!(caps.session_bridge, "{backend}");
+            assert!(caps.quota, "{backend}");
+        }
+
+        assert!(BackendKind::Opencode.capabilities().questions);
+        assert!(BackendKind::Kilo.capabilities().questions);
+        assert_eq!(
+            BackendKind::Opencode.capabilities().file_attach,
+            FileAttachMode::Native
+        );
+        assert!(!BackendKind::Claude.capabilities().questions);
+
+        let codex = BackendKind::Codex.capabilities();
+        assert_eq!(codex.file_attach, FileAttachMode::ImagesNative);
+        assert!(!codex.session_resume);
+
+        for no_raw in [
+            BackendKind::Opencode,
+            BackendKind::Kilo,
+            BackendKind::Devin,
+            BackendKind::Deepseek,
+        ] {
+            assert!(!no_raw.capabilities().raw_session_attach, "{no_raw}");
+        }
+        for has_raw in [
+            BackendKind::Claude,
+            BackendKind::Codex,
+            BackendKind::Cline,
+            BackendKind::Copilot,
+            BackendKind::Kiro,
+            BackendKind::Agy,
+        ] {
+            assert!(has_raw.capabilities().raw_session_attach, "{has_raw}");
+        }
+
+        let val = serde_json::to_value(codex).unwrap();
+        assert_eq!(val["file_attach"], "images_native");
+        assert_eq!(val["session_resume"], false);
+        assert_eq!(val["raw_session_attach"], true);
     }
 }

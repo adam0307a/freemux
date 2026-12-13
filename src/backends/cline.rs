@@ -221,11 +221,10 @@ pub fn parse_cline_ndjson(stdout: &str) -> ParsedClineOutput {
                             if let Some(reason) = ev.get("reason").and_then(Value::as_str)
                                 && is_failure_reason(reason)
                             {
-                                parsed.error = Some(
-                                    extract_error_message(ev).unwrap_or_else(|| {
+                                parsed.error =
+                                    Some(extract_error_message(ev).unwrap_or_else(|| {
                                         format!("Cline agent ended with reason: {reason}")
-                                    }),
-                                );
+                                    }));
                             }
                         }
                         Some("error") => {
@@ -339,7 +338,10 @@ mod tests {
         assert!(ro.contains(&"--json".to_string()));
         assert!(ro.contains(&"--plan".to_string()));
         assert!(!ro.contains(&"--yolo".to_string()));
-        assert!(ro.windows(2).any(|w| w == ["-m", "cline-free/nemotron-3.5-super-vl"]));
+        assert!(
+            ro.windows(2)
+                .any(|w| w == ["-m", "cline-free/nemotron-3.5-super-vl"])
+        );
         assert!(ro.windows(2).any(|w| w == ["--thinking", "high"]));
         assert!(ro.windows(2).any(|w| w == ["--id", "conv_123"]));
         assert!(ro.windows(2).any(|w| w == ["-t", "120"]));

@@ -36,7 +36,7 @@ Rough guidance only — the user's own accounts, plans and `freemux.toml` roles 
 | Need | Good first pick | Why |
 |------|-----------------|-----|
 | Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`, `agy` | Often run on free or low-cost models (`copilot`, `devin`, `kiro` and `agy` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
-| Large-context reading across many files | `agy` | Gemini-family long-context models (`gemini` is accepted as an alias for `agy`; Gemini CLI was sunset by Google) |
+| Large-context reading across many files | `agy` | Gemini-family long-context models (`gemini` is accepted as an alias for `agy`; Google moved consumer Gemini CLI access to Antigravity CLI) |
 | Careful implementation or final review | `claude`, `codex` | Stronger reasoning, usually paid |
 | Second opinion on your own work | Any backend from a *different* model family than yours | Catches blind spots you share with yourself |
 

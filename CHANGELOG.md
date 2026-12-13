@@ -1,0 +1,99 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [Unreleased]
+
+### Added
+- Dirty worktree snapshot support in `src/worktree.rs`: uncommitted tracked edits and non-ignored untracked files are committed as a detached baseline inside temporary worktrees so workers see current local edits while diffing/applying only the worker's delta.
+- Formal `BackendCapabilities` matrix (`src/backends/mod.rs`) exposed on `BackendInfo` (`freemux doctor --json`, MCP `list_backends`), displayed in the `F1 Backends` detail pane, and reused by `export_session_context` for `attach --raw` eligibility.
+- `[mcp]` guardrails in `freemux.toml`: `max_permission` (defaults to `"safe-edit"`) and `allow_verify` (defaults to `true`) enforced across `run_agent`, `run_chain`, and `run_parallel` without restricting local CLI or TUI runs.
+- `[quota] enabled = false` config option and `FREEMUX_NO_QUOTA=1` environment variable to disable all quota lookups.
+- Expanded secret redaction in `src/sessions/redact.rs` covering 3-segment JWTs, `Bearer <token>`, `.env` / `key=value` / JSON labeled secrets, and `AWS_SECRET_ACCESS_KEY`.
+- `rust-toolchain.toml` (`1.100.0`), MSRV (`rust-version = "1.89"`), `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), and CI `cargo fmt --check` + default/headless `cargo clippy -- -D warnings` gates.
+- `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/remote.md`, and `docs/reference.md`.
+
+### Changed
+- Split `src/tui/app.rs` and `src/tui/ui.rs` into focused submodules under `src/tui/app/` and `src/tui/ui/`.
+- Made TUI tests hermetic under `cfg!(test)` so `cargo test` does not depend on host-installed CLIs.
+- Streamlined `README.md` with a 10-backend capability matrix and linked reference/remote guides under `docs/`.
+
+### Fixed
+- Made SHA256 checksum verification fail-closed in `scripts/install.ps1` (removed warning-only `catch` swallow) and `scripts/install.sh`.
+- Added Unix process-group termination (`process_group(0)` + `kill -KILL -<pgid>`) in `src/process.rs` and `src/backends/opencode_bridge.rs`.
+- Resolved all default, `--no-default-features`, and cross-platform Clippy warnings.
+
+## [0.4.4] - 2026-12-13
+
+### Added
+- Project memory mode in the TUI attaches repository `CLAUDE.md` and Claude Code auto-memory (read-only, redacted) alongside `.freemux/memory.md`, and explains in plain words what memory each run attaches.
+- Expanded `src/sessions/redact.rs` coverage to 20 token-prefix rules, PEM private key blocks, and URL passwords, and documented redaction limits in `README.md`.
+
+## [0.4.3] - 2026-12-12
+
+### Added
+- `Full history` context mode (`--history` / TUI toggle) and pane focus hints (`Tab`).
+- Default test-writing instruction for edit-capable runs (`[defaults] write_tests = true`) and automatic `verify_retries` loop handing failing worktree `verify` checks back to the worker.
+- Cross-CLI `[MUX]` thread memory records failed attempts as dead ends so subsequent workers avoid repeating them.
+
+## [0.4.2] - 2026-12-11
+
+### Added
+- Session picker grouping by project (`F4`), incremental per-source streaming results, and terminal transparency (`F10` / `Shift+F10`).
+- Remote usage guide for driving `fmx` from a phone via Tailscale + SSH or remote desktop.
+
+## [0.4.1] - 2026-12-10
+
+### Added
+- Agent CLI session discovery inside `Ctrl+G` (`OpenCode`, `Kilo`, `Cline`, `Copilot`, `Devin`, `Kiro`, `DeepSeek`), interactive TUI mascot, and 22 built-in themes (`F7` / `Ctrl+T`).
+
+## [0.4.0] - 2026-12-10
+
+### Changed
+- **BREAKING:** Renamed the project from `agentmux` to `freemux` (binary `freemux`, config `freemux.toml`, threads directory `~/.freemux/threads/`).
+
+### Added
+- `fmx` shortcut binary for `freemux tui`.
+- Live OpenCode / Kilo `question` tool bridge allowing interactive user answers mid-run in the TUI.
+
+## [0.3.5] - 2026-12-10
+
+### Added
+- Live **Quota** column across 10 CLI backends (`opencode`, `kilo`, `claude`, `codex`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`, `agy`).
+- Windows paste-burst detection and 12 TUI themes.
+
+## [0.3.4] - 2026-12-08
+
+### Added
+- Multi-agent output-to-input pipelines (`freemux chain`, MCP `run_chain`, `[[pipelines.<name>.steps]]`).
+- Embedded `SKILL.md` installer (`freemux skill` / `F1` -> `s`), mouse drag-selection auto-copy, and `F7` Theme Picker.
+
+## [0.3.3] - 2026-12-08
+
+### Added
+- Midnight Indigo TUI redesign, live agent thinking stream (`F8`), and 6 switchable themes.
+
+## [0.3.2] - 2026-12-08
+
+### Added
+- Dual Memory: cross-CLI persistent `[MUX]` threads (`Ctrl+G` / `Ctrl+N`) and per-project notes (`.freemux/memory.md`).
+
+## [0.3.1] - 2026-12-08
+
+### Added
+- `Enter` to submit in `Prompt` (`Shift+Enter` / `Ctrl+J` newline), `Alt+Up` prompt recall, and `c` / `Ctrl+Y` / `o` worktree path actions.
+
+## [0.3.0] - 2026-12-08
+
+### Added
+- Isolated `git worktree` execution with `F6` TUI diff review (`a` Apply / `x` Discard), automatic backend fallback chains, and one-line Windows/macOS/Linux installers.
+
+## [0.2.0] - 2026-12-08
+
+### Added
+- Cline and DeepSeek Harness (`dsh`) backends, mouse/touchpad scrolling, and prompt auto-clear.
+
+## [0.1.0] - 2026-12-08
+
+### Added
+- Initial release (`agentmux`): single-binary Rust MCP server, CLI, and `ratatui` TUI orchestrator with Windows `.cmd` shim resolution and `Ctrl+G` IDE session bridge.

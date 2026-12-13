@@ -5,6 +5,7 @@ use serde::Serialize;
 /// Describes how a CLI executable was resolved from `PATH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ResolutionKind {
     DirectBinary,
     WindowsCmdNativeExe,
@@ -59,7 +60,10 @@ fn resolve_in_dir(name: &str, dir: &Path, all_dirs: &[PathBuf]) -> Option<Resolv
         }
         return Some(ResolvedCommand {
             program: PathBuf::from("cmd.exe"),
-            prefix_args: vec!["/C".to_string(), cmd_candidate.to_string_lossy().into_owned()],
+            prefix_args: vec![
+                "/C".to_string(),
+                cmd_candidate.to_string_lossy().into_owned(),
+            ],
             resolution_kind: ResolutionKind::WindowsCmdFallback,
         });
     }
@@ -71,16 +75,15 @@ fn resolve_in_dir(name: &str, dir: &Path, all_dirs: &[PathBuf]) -> Option<Resolv
 fn resolve_in_dir(name: &str, dir: &Path, _all_dirs: &[PathBuf]) -> Option<ResolvedCommand> {
     use std::os::unix::fs::PermissionsExt;
     let candidate = dir.join(name);
-    if candidate.is_file() {
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.permissions().mode() & 0o111 != 0 {
-                return Some(ResolvedCommand {
-                    program: candidate,
-                    prefix_args: Vec::new(),
-                    resolution_kind: ResolutionKind::DirectBinary,
-                });
-            }
-        }
+    if candidate.is_file()
+        && let Ok(meta) = std::fs::metadata(&candidate)
+        && meta.permissions().mode() & 0o111 != 0
+    {
+        return Some(ResolvedCommand {
+            program: candidate,
+            prefix_args: Vec::new(),
+            resolution_kind: ResolutionKind::DirectBinary,
+        });
     }
     None
 }
@@ -101,6 +104,7 @@ fn find_node_exe(cmd_dir: &Path, all_dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Pure, testable parser for Windows `.cmd` npm shims (`opencode.cmd`, `kilo.cmd`, `gemini.cmd`).
+#[cfg(any(windows, test))]
 pub fn parse_windows_cmd_shim(
     content: &str,
     cmd_dir: &Path,
@@ -111,24 +115,27 @@ pub fn parse_windows_cmd_shim(
     let tokens = extract_quoted_tokens(content);
 
     // Pattern 1: npm Node shim invoking `"%_prog%" "<script>"`
-    if let Some(prog_idx) = tokens.iter().position(|t| t.eq_ignore_ascii_case("%_prog%"))
-        && let Some(raw_script) = tokens.get(prog_idx + 1) {
-            let expanded = expand_dp0(raw_script, cmd_dir);
-            let script_path = normalize_path(&expanded);
-            if let Some(node_exe) = node_resolver() {
-                return ResolvedCommand {
-                    program: node_exe,
-                    prefix_args: vec![script_path.to_string_lossy().into_owned()],
-                    resolution_kind: ResolutionKind::WindowsCmdNodeScript,
-                };
-            }
+    if let Some(prog_idx) = tokens
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("%_prog%"))
+        && let Some(raw_script) = tokens.get(prog_idx + 1)
+    {
+        let expanded = expand_dp0(raw_script, cmd_dir);
+        let script_path = normalize_path(&expanded);
+        if let Some(node_exe) = node_resolver() {
+            return ResolvedCommand {
+                program: node_exe,
+                prefix_args: vec![script_path.to_string_lossy().into_owned()],
+                resolution_kind: ResolutionKind::WindowsCmdNodeScript,
+            };
         }
+    }
 
     // Pattern 2: native .exe wrapper shim such as `"%dp0%\node_modules\opencode-ai\bin\opencode.exe" %*`
     // or Desktop Electron CLI shim such as `"%~dp0..\..\..\..\DeepSeek Harness.exe" --expose-internals "%~dp0..\..\..\app.asar\...\cli.js" %*`
     for (idx, token) in tokens.iter().enumerate() {
-        let has_dp0 =
-            contains_ascii_ignore_case(token, "%dp0%") || contains_ascii_ignore_case(token, "%~dp0");
+        let has_dp0 = contains_ascii_ignore_case(token, "%dp0%")
+            || contains_ascii_ignore_case(token, "%~dp0");
         if has_dp0 && ends_with_ascii_ignore_case(token, ".exe") {
             let expanded = expand_dp0(token, cmd_dir);
             let exe_path = normalize_path(&expanded);
@@ -159,6 +166,7 @@ pub fn parse_windows_cmd_shim(
     }
 }
 
+#[cfg(any(windows, test))]
 fn extract_quoted_tokens(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = input;
@@ -174,6 +182,7 @@ fn extract_quoted_tokens(input: &str) -> Vec<String> {
     out
 }
 
+#[cfg(any(windows, test))]
 fn expand_dp0(raw: &str, cmd_dir: &Path) -> PathBuf {
     let dir_str = cmd_dir.to_string_lossy();
     let dir_clean = dir_str.trim_end_matches(['\\', '/']);
@@ -205,6 +214,7 @@ fn expand_dp0(raw: &str, cmd_dir: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(windows, test))]
 fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -219,17 +229,20 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(any(windows, test))]
 fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     let h = haystack.to_ascii_lowercase();
     let n = needle.to_ascii_lowercase();
     h.contains(&n)
 }
 
+#[cfg(any(windows, test))]
 fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
     haystack.len() >= suffix.len()
         && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+#[cfg(any(windows, test))]
 fn replace_ascii_ignore_case(input: &str, pattern: &str, replacement: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let pat_lower = pattern.to_ascii_lowercase();
@@ -264,7 +277,10 @@ CALL :find_dp0
         let cmd_path = cmd_dir.join("opencode.cmd");
         let resolved = parse_windows_cmd_shim(shim, cmd_dir, &cmd_path, |_| true, || None);
 
-        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNativeExe);
+        assert_eq!(
+            resolved.resolution_kind,
+            ResolutionKind::WindowsCmdNativeExe
+        );
         assert!(resolved.prefix_args.is_empty());
         assert!(
             resolved
@@ -298,7 +314,10 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             || Some(PathBuf::from("C:\\Program Files\\nodejs\\node.exe")),
         );
 
-        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNodeScript);
+        assert_eq!(
+            resolved.resolution_kind,
+            ResolutionKind::WindowsCmdNodeScript
+        );
         assert_eq!(
             resolved.program,
             PathBuf::from("C:\\Program Files\\nodejs\\node.exe")
@@ -322,7 +341,10 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             || Some(PathBuf::from("C:\\Program Files\\nodejs\\node.exe")),
         );
 
-        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNodeScript);
+        assert_eq!(
+            resolved.resolution_kind,
+            ResolutionKind::WindowsCmdNodeScript
+        );
         assert!(resolved.prefix_args[0].contains("gemini.js"));
     }
 
@@ -341,7 +363,10 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             || Some(PathBuf::from("C:\\Program Files\\nodejs\\node.exe")),
         );
 
-        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNodeScript);
+        assert_eq!(
+            resolved.resolution_kind,
+            ResolutionKind::WindowsCmdNodeScript
+        );
         assert!(resolved.prefix_args[0].contains("cline"));
     }
 
@@ -357,7 +382,10 @@ exit /b %errorlevel%
         let cmd_path = cmd_dir.join("dsh.cmd");
         let resolved = parse_windows_cmd_shim(shim, cmd_dir, &cmd_path, |_| true, || None);
 
-        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNativeExe);
+        assert_eq!(
+            resolved.resolution_kind,
+            ResolutionKind::WindowsCmdNativeExe
+        );
         assert!(
             resolved
                 .program

@@ -17,16 +17,33 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         .ok_or(FetchError::Format)?;
     let amount = info
         .get("total_balance")
-        .and_then(|t| t.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| t.as_f64()))
+        .and_then(|t| {
+            t.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| t.as_f64())
+        })
         .ok_or(FetchError::Format)?;
-    let currency = info.get("currency").and_then(Value::as_str).unwrap_or("USD").to_string();
-    Ok(ProviderData { balance: Some(Balance { amount, currency }), ..Default::default() })
+    let currency = info
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("USD")
+        .to_string();
+    Ok(ProviderData {
+        balance: Some(Balance { amount, currency }),
+        ..Default::default()
+    })
 }
 
 pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let key = creds::deepseek_key(creds::real_env)?;
     let bearer = format!("Bearer {key}");
-    let v = http::get_json(URL, &[("Authorization", bearer.as_str()), ("Accept", "application/json")])?;
+    let v = http::get_json(
+        URL,
+        &[
+            ("Authorization", bearer.as_str()),
+            ("Accept", "application/json"),
+        ],
+    )?;
     parse(&v, now)
 }
 
@@ -41,7 +58,16 @@ mod tests {
             {"currency": "CNY", "total_balance": "110.00", "granted_balance": "10.00", "topped_up_balance": "100.00"}
         ]});
         let d = parse(&v, 0).unwrap();
-        assert_eq!(d.balance, Some(Balance { amount: 110.0, currency: "CNY".into() }));
-        assert_eq!(parse(&json!({"balance_infos": []}), 0).unwrap_err(), FetchError::Format);
+        assert_eq!(
+            d.balance,
+            Some(Balance {
+                amount: 110.0,
+                currency: "CNY".into()
+            })
+        );
+        assert_eq!(
+            parse(&json!({"balance_infos": []}), 0).unwrap_err(),
+            FetchError::Format
+        );
     }
 }

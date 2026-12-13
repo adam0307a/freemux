@@ -6,6 +6,13 @@ isolate_state = true
 # verify_retries = 2 # hand a failing check back to the same worker to fix (default 2, max 5, 0 = off)
 # write_tests = true # edit-capable runs (safe-edit / yolo) are asked to add tests for their change and run them; false disables
 
+# [mcp] # optional guardrails enforced only on incoming MCP calls (`freemux serve`)
+# max_permission = "safe-edit" # read-only | safe-edit (default) | yolo
+# allow_verify = true # false blocks caller-supplied `verify` shell commands (keeps [defaults] verify)
+
+# [quota] # optional quota/usage lookup control
+# enabled = true # set false (or FREEMUX_NO_QUOTA=1) to disable all quota network/CLI probes
+
 [agents.reviewer]
 description = "Read-only senior code reviewer focusing on bugs, security, and maintainability"
 backend = "opencode"

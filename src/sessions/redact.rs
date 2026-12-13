@@ -1,15 +1,20 @@
 //! Secret scrubbing for text freemux hands to a third-party model: tokens with a known prefix,
-//! PEM private key blocks and passwords inside connection URLs.
+//! JWTs, Bearer tokens, labeled `.env` / `key=value` secrets, PEM private key blocks and
+//! passwords inside connection URLs.
 
 use std::ops::Range;
 
 const MARKER: &str = "[REDACTED]";
 
-/// Deterministically redact common API keys, private keys and URL passwords before passing
-/// context to external models. Running it again on its own output changes nothing.
+/// Deterministically redact common API keys, JWTs, Bearer tokens, labeled secrets, private keys
+/// and URL passwords before passing context to external models. Running it again on its own
+/// output changes nothing.
 pub fn redact_secrets(input: &str) -> String {
     let mut spans = Vec::new();
     find_tokens(input, &mut spans);
+    find_jwts(input, &mut spans);
+    find_bearer_tokens(input, &mut spans);
+    find_labeled_secrets(input, &mut spans);
     find_private_keys(input, &mut spans);
     find_url_passwords(input, &mut spans);
     spans.sort_unstable_by_key(|span: &Range<usize>| span.start);
@@ -314,6 +319,409 @@ fn is_placeholder(password: &str) -> bool {
     braced || variable || password == "%s" || password.bytes().all(|b| b == b'*')
 }
 
+// ----- JWTs, Bearer tokens & labeled (.env / key=value) secrets -------------
+
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn find_jwts(input: &str, spans: &mut Vec<Range<usize>>) {
+    let bytes = input.as_bytes();
+    for (start, _) in input.match_indices("eyJ") {
+        if !starts_a_word(&bytes[..start]) {
+            continue;
+        }
+        let header_len = bytes[start..].iter().take_while(|&&b| is_b64url(b)).count();
+        let dot1 = start + header_len;
+        if header_len < 10 || bytes.get(dot1) != Some(&b'.') {
+            continue;
+        }
+        let payload_start = dot1 + 1;
+        let payload_len = bytes[payload_start..]
+            .iter()
+            .take_while(|&&b| is_b64url(b))
+            .count();
+        let dot2 = payload_start + payload_len;
+        if payload_len < 10 || bytes.get(dot2) != Some(&b'.') {
+            continue;
+        }
+        let sig_start = dot2 + 1;
+        let sig_body_len = bytes[sig_start..]
+            .iter()
+            .take_while(|&&b| is_b64url(b))
+            .count();
+        let mut sig_end = sig_start + sig_body_len;
+        while bytes.get(sig_end) == Some(&b'=') {
+            sig_end += 1;
+        }
+        if sig_body_len >= 16 {
+            spans.push(start..sig_end);
+        }
+    }
+}
+
+fn find_bearer_tokens(input: &str, spans: &mut Vec<Range<usize>>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 7 < bytes.len() {
+        if bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && starts_a_word(&bytes[..i])
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            let mut tok_start = i + 6;
+            while matches!(bytes.get(tok_start), Some(b' ' | b'\t')) {
+                tok_start += 1;
+            }
+            let tok_len = bytes[tok_start..]
+                .iter()
+                .take_while(|&&b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+                })
+                .count();
+            let tok_end = tok_start + tok_len;
+            if tok_len >= 20 {
+                let tok = &input[tok_start..tok_end];
+                if !is_placeholder(tok)
+                    && !tok.eq_ignore_ascii_case(MARKER)
+                    && !tok.starts_with('<')
+                    && !tok.starts_with('$')
+                {
+                    spans.push(tok_start..tok_end);
+                }
+            }
+            i = tok_end.max(i + 6);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn is_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_sensitive_key(raw_key: &str) -> bool {
+    const SUFFIX_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "db_pass",
+        "secret",
+        "secret_key",
+        "secret_access_key",
+        "api_key",
+        "apikey",
+        "private_key",
+        "signing_key",
+        "encryption_key",
+        "master_key",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "bearer_token",
+        "session_token",
+        "api_token",
+        "bot_token",
+        "oauth_token",
+        "aws_session_token",
+        "aws_secret_access_key",
+        "client_secret",
+        "webhook_secret",
+        "jwt_secret",
+    ];
+
+    let lower = raw_key.to_ascii_lowercase().replace('-', "_");
+    let trimmed = lower.trim_start_matches('_');
+    if trimmed.is_empty() || trimmed.ends_with("_url") {
+        return false;
+    }
+    if trimmed.starts_with("aws_secret") {
+        return true;
+    }
+    if SUFFIX_KEYS
+        .iter()
+        .any(|s| trimmed == *s || trimmed.ends_with(&format!("_{s}")))
+    {
+        return true;
+    }
+    let is_all_caps = raw_key.bytes().any(|b| b.is_ascii_uppercase())
+        && raw_key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    is_all_caps && (trimmed == "token" || trimmed.ends_with("_token"))
+}
+
+fn is_code_decl_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "let"
+            | "const"
+            | "var"
+            | "mut"
+            | "pub"
+            | "fn"
+            | "struct"
+            | "type"
+            | "interface"
+            | "def"
+            | "val"
+            | "final"
+            | "static"
+            | "private"
+            | "public"
+    )
+}
+
+fn is_non_secret_value(val: &str) -> bool {
+    if val.len() < 6 || is_placeholder(val) || val.eq_ignore_ascii_case(MARKER) {
+        return true;
+    }
+    if val.starts_with('<') || val.bytes().all(|b| matches!(b, b'*' | b'x' | b'X' | b'.')) {
+        return true;
+    }
+    let lower = val.to_ascii_lowercase();
+    if lower.starts_with("your_") || lower.starts_with("your-") || lower.starts_with("xxx") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "nil"
+            | "undefined"
+            | "redacted"
+            | "changeme"
+            | "change_me"
+            | "change-me"
+            | "placeholder"
+            | "example"
+            | "string"
+            | "boolean"
+            | "number"
+            | "integer"
+            | "object"
+            | "option"
+            | "secret"
+            | "password"
+            | "default"
+            | "optional"
+            | "required"
+            | "dummy"
+            | "sample"
+    )
+}
+
+fn is_url_userinfo(before_key: &[u8]) -> bool {
+    let line_start = before_key
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t' | b'"' | b'\''))
+        .map_or(0, |idx| idx + 1);
+    before_key[line_start..].ends_with(b"://")
+}
+
+fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = bytes[i];
+        if sep != b'=' && sep != b':' {
+            i += 1;
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+        let next = bytes.get(i + 1).copied();
+        if sep == b'='
+            && (matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':'))
+                || matches!(next, Some(b'=' | b'>')))
+        {
+            i += 1;
+            continue;
+        }
+        if sep == b':'
+            && (prev == Some(b':')
+                || matches!(next, Some(b':' | b'='))
+                || bytes[i + 1..].starts_with(b"//"))
+        {
+            i += 1;
+            continue;
+        }
+
+        // Look left of the separator for the key identifier (optionally quoted in JSON/YAML).
+        let mut left = i;
+        while left > 0 && matches!(bytes[left - 1], b' ' | b'\t') {
+            left -= 1;
+        }
+        let mut escaped_key_quote = false;
+        let key_quote = if left > 0 && matches!(bytes[left - 1], b'"' | b'\'') {
+            let q = bytes[left - 1];
+            left -= 1;
+            if q == b'"' && left > 0 && bytes[left - 1] == b'\\' {
+                escaped_key_quote = true;
+                left -= 1;
+            }
+            Some(q)
+        } else {
+            None
+        };
+        let key_end = left;
+        while left > 0 && is_key_byte(bytes[left - 1]) {
+            left -= 1;
+        }
+        let key_start = left;
+        if key_start == key_end {
+            i += 1;
+            continue;
+        }
+        if let Some(q) = key_quote {
+            if key_start == 0 || bytes[key_start - 1] != q {
+                i += 1;
+                continue;
+            }
+            left = key_start - 1;
+            if escaped_key_quote && left > 0 && bytes[left - 1] == b'\\' {
+                left -= 1;
+            }
+        } else if !starts_a_word(&bytes[..key_start])
+            || (sep == b':' && is_url_userinfo(&bytes[..key_start]))
+        {
+            i += 1;
+            continue;
+        }
+
+        let raw_key = &input[key_start..key_end];
+        if !is_sensitive_key(raw_key) {
+            i += 1;
+            continue;
+        }
+
+        // Check for a preceding code declaration keyword (`let`, `pub`, `const`, etc.).
+        let mut decl_end = left;
+        while decl_end > 0 && matches!(bytes[decl_end - 1], b' ' | b'\t') {
+            decl_end -= 1;
+        }
+        let mut decl_start = decl_end;
+        while decl_start > 0
+            && (bytes[decl_start - 1].is_ascii_alphanumeric() || bytes[decl_start - 1] == b'_')
+        {
+            decl_start -= 1;
+        }
+        let is_code_decl = decl_start < decl_end
+            && starts_a_word(&bytes[..decl_start])
+            && is_code_decl_keyword(&input[decl_start..decl_end]);
+
+        // Scan right of separator for quoted or unquoted value.
+        let mut right = i + 1;
+        while right < bytes.len() && matches!(bytes[right], b' ' | b'\t') {
+            right += 1;
+        }
+        if right >= bytes.len() || matches!(bytes[right], b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+
+        let escaped_json_quote = bytes[right..].starts_with(b"\\\"");
+        if escaped_json_quote || matches!(bytes[right], b'"' | b'\'') {
+            let (quote_byte, val_start) = if escaped_json_quote {
+                (b'"', right + 2)
+            } else {
+                (bytes[right], right + 1)
+            };
+            let mut pos = val_start;
+            let mut val_end = None;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'\r' || b == b'\n' {
+                    break;
+                }
+                if escaped_json_quote {
+                    if bytes[pos..].starts_with(b"\\\"") {
+                        val_end = Some(pos);
+                        pos += 2;
+                        break;
+                    }
+                    if bytes[pos..].starts_with(b"\\n") || bytes[pos..].starts_with(b"\\r") {
+                        break;
+                    }
+                } else if b == quote_byte {
+                    val_end = Some(pos);
+                    pos += 1;
+                    break;
+                } else if b == b'\\' && pos + 1 < bytes.len() {
+                    if matches!(bytes[pos + 1], b'n' | b'r') {
+                        break;
+                    }
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+            }
+            if let Some(end) = val_end {
+                let val = &input[val_start..end];
+                if !is_non_secret_value(val) {
+                    spans.push(val_start..end);
+                }
+                i = pos;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_code_decl {
+            i += 1;
+            continue;
+        }
+
+        let val_start = right;
+        let mut pos = val_start;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if matches!(
+                b,
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'#'
+                    | b','
+                    | b';'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'"'
+                    | b'\''
+            ) {
+                break;
+            }
+            if b == b'\\'
+                && bytes
+                    .get(pos + 1)
+                    .is_some_and(|&n| matches!(n, b'n' | b'r' | b't' | b'"' | b'\''))
+            {
+                break;
+            }
+            pos += 1;
+        }
+        let val = &input[val_start..pos];
+        let looks_like_code_or_url = val.starts_with(['&', '*', '!', '.'])
+            || val.contains("://")
+            || val.contains("->")
+            || val.contains("::")
+            || val.contains(['(', ')', '{', '}', '[', ']', '<', '>'])
+            || (sep == b':'
+                && val.len() < 24
+                && val
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'.')));
+        if !looks_like_code_or_url && !is_non_secret_value(val) {
+            spans.push(val_start..pos);
+        }
+        i = pos.max(i + 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,10 +951,81 @@ mod tests {
     #[test]
     fn redacting_twice_changes_nothing() {
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let aws_secret = concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY");
         let once = redact_secrets(&format!(
-            "postgres://a:pw@h sk-ant-abcdefghijklmnop123\n-----BEGIN PRIVATE KEY-----\n{body}\n"
+            "postgres://a:pw@h sk-ant-abcdefghijklmnop123\n{jwt}\nDB_PASSWORD=hunter2\nAWS_SECRET_ACCESS_KEY={aws_secret}\nAuthorization: Bearer super_secret_bearer_token_value\n-----BEGIN PRIVATE KEY-----\n{body}\n"
         ));
-        assert_eq!(once, "postgres://a:[REDACTED]@h [REDACTED]\n[REDACTED]\n");
+        assert_eq!(
+            once,
+            "postgres://a:[REDACTED]@h [REDACTED]\n[REDACTED]\nDB_PASSWORD=[REDACTED]\nAWS_SECRET_ACCESS_KEY=[REDACTED]\nAuthorization: Bearer [REDACTED]\n[REDACTED]\n"
+        );
         assert_eq!(redact_secrets(&once), once);
+    }
+
+    #[test]
+    fn redacts_jwts_and_preserves_trailing_punctuation() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        assert_eq!(
+            redact_secrets(&format!("Got token {jwt}.")),
+            "Got token [REDACTED]."
+        );
+        assert_eq!(
+            redact_secrets(&format!(r#"{{"id_token":"{jwt}"}}"#)),
+            r#"{"id_token":"[REDACTED]"}"#
+        );
+        // Two-segment or short non-JWT strings are left alone.
+        let non_jwt = "eyJfoo.bar_baz_qux";
+        assert_eq!(redact_secrets(non_jwt), non_jwt);
+    }
+
+    #[test]
+    fn redacts_bearer_tokens_and_labeled_env_or_aws_secrets() {
+        let aws_secret = concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY");
+        assert_eq!(
+            redact_secrets("Authorization: Bearer 1234567890abcdefghij"),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets(&format!("AWS_SECRET_ACCESS_KEY={aws_secret}")),
+            "AWS_SECRET_ACCESS_KEY=[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets(&format!("aws_secret_access_key = {aws_secret}\n")),
+            "aws_secret_access_key = [REDACTED]\n"
+        );
+        assert_eq!(
+            redact_secrets(
+                "DB_PASSWORD=hunter2\nAPI_KEY=\"prod_9f8e7d6c5b4a\"\nMY_TOKEN='tok_9876543210'\n"
+            ),
+            "DB_PASSWORD=[REDACTED]\nAPI_KEY=\"[REDACTED]\"\nMY_TOKEN='[REDACTED]'\n"
+        );
+        assert_eq!(
+            redact_secrets(r#"{"client_secret":"s3cr3t-value-123","password":"myS3cretPass"}"#),
+            r#"{"client_secret":"[REDACTED]","password":"[REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_secrets(r#"\"api_key\":\"secret_json_escaped_99\""#),
+            r#"\"api_key\":\"[REDACTED]\""#
+        );
+    }
+
+    #[test]
+    fn labeled_redaction_skips_code_declarations_types_and_placeholders() {
+        for text in [
+            "let password = user_input;",
+            "pub password: String,",
+            "api_key: Option<String>,",
+            "password = ${DB_PASS}",
+            "password = $DB_PASS",
+            "password = \"changeme\"",
+            "password = \"\"",
+            "password = 1234",
+            "secret = true",
+            "Authorization: Bearer ${TOKEN_VAR}",
+            "password: user.password",
+        ] {
+            assert_eq!(redact_secrets(text), text, "{text}");
+        }
     }
 }

@@ -4,6 +4,7 @@ mod backends;
 mod claude_context;
 mod config;
 mod mcp;
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod memory;
 mod parallel;
 mod pipeline;
@@ -13,7 +14,9 @@ mod process;
 mod question;
 mod quota;
 mod resolver;
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod roles;
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod sessions;
 mod skills;
 #[cfg(feature = "tui")]
@@ -37,9 +40,10 @@ use crate::parallel::{
 use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
 use crate::process::ProcessEvent;
 use crate::sessions::{
-    ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
-    format_relative_age, format_size_kb,
+    ContextMode, IdeKind, discover_sessions, format_relative_age, format_size_kb,
 };
+#[cfg(feature = "tui")]
+use crate::sessions::{export_session_context, find_session};
 use crate::skills::{
     EMBEDDED_SKILL_MD, SkillTargetKind, discover_all_skill_targets, install_skill_to,
     project_skill_path, remove_skill_at, status_for_path,
@@ -334,11 +338,22 @@ pub async fn run(entry: Entry) -> Result<()> {
             let cfg = AppConfig::load(config.as_deref())?;
             serve_stdio(cfg).await?;
         }
-        Some(Commands::Doctor { json: as_json, no_quota }) => {
+        Some(Commands::Doctor {
+            json: as_json,
+            no_quota,
+        }) => {
             let mut backends = detect_all_backends();
-            if !no_quota {
-                let ready: Vec<BackendKind> =
-                    backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+            let quota_enabled = !no_quota
+                && AppConfig::load(None)
+                    .map(|c| c.quota.enabled)
+                    .unwrap_or(true)
+                && crate::quota::is_enabled();
+            if quota_enabled {
+                let ready: Vec<BackendKind> = backends
+                    .iter()
+                    .filter(|b| b.available)
+                    .map(|b| b.backend)
+                    .collect();
                 crate::quota::refresh_many(&ready).await;
                 let now = crate::quota::now_unix();
                 for b in &mut backends {
@@ -346,7 +361,10 @@ pub async fn run(entry: Entry) -> Result<()> {
                 }
             }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&json!({ "backends": backends }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "backends": backends }))?
+                );
             } else {
                 let now = crate::quota::now_unix();
                 println!(
@@ -365,7 +383,14 @@ pub async fn run(entry: Entry) -> Result<()> {
                         (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
                         (None, _) => "-".to_string(),
                     };
-                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend.to_string(), status, quota, res, cmd);
+                    println!(
+                        "{:<10} {:<10} {:<22} {:<24} {}",
+                        b.backend.to_string(),
+                        status,
+                        quota,
+                        res,
+                        cmd
+                    );
                 }
             }
         }
@@ -377,9 +402,14 @@ pub async fn run(entry: Entry) -> Result<()> {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
             } else if cfg.agents.is_empty() {
-                println!("No agent roles configured. Pass --backend directly or create freemux.toml.");
+                println!(
+                    "No agent roles configured. Pass --backend directly or create freemux.toml."
+                );
             } else {
-                println!("{:<16} {:<10} {:<28} DESCRIPTION", "ROLE", "BACKEND", "MODEL");
+                println!(
+                    "{:<16} {:<10} {:<28} DESCRIPTION",
+                    "ROLE", "BACKEND", "MODEL"
+                );
                 for (name, role) in &cfg.agents {
                     println!(
                         "{:<16} {:<10} {:<28} {}",
@@ -466,7 +496,10 @@ pub async fn run(entry: Entry) -> Result<()> {
                     eprintln!("[freemux] fallback: {} -> {}", orig, result.backend);
                 }
                 if let Some(sid) = result.session_id {
-                    eprintln!("[freemux] status={} session_id={} elapsed_ms={}", result.status, sid, result.execution_time_ms);
+                    eprintln!(
+                        "[freemux] status={} session_id={} elapsed_ms={}",
+                        result.status, sid, result.execution_time_ms
+                    );
                 }
             }
             if result.status != "success" {
@@ -741,7 +774,11 @@ pub async fn run(entry: Entry) -> Result<()> {
                 })?;
                 (Some(name), pipe.steps.clone(), pipe.stop_on_error)
             } else if let Some(spec) = steps {
-                (Some(spec.clone()), parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?, true)
+                (
+                    Some(spec.clone()),
+                    parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?,
+                    true,
+                )
             } else if !step.is_empty() {
                 let mut parsed = Vec::with_capacity(step.len());
                 for s in &step {
@@ -805,7 +842,12 @@ pub async fn run(entry: Entry) -> Result<()> {
                     if let Some(wt) = &st.worktree {
                         eprintln!(
                             "\n[freemux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
-                            st.index, st.name, wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                            st.index,
+                            st.name,
+                            wt.files_changed,
+                            wt.insertions,
+                            wt.deletions,
+                            wt.worktree_path
                         );
                     }
                 }
@@ -833,7 +875,10 @@ fn handle_skill_command(action: SkillAction) -> Result<()> {
         SkillAction::Status { json: as_json } => {
             let targets = discover_all_skill_targets(&backends);
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&json!({ "targets": targets }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "targets": targets }))?
+                );
             } else {
                 println!("{:<14} {:<10} {:<15} PATH", "TARGET", "ENV", "SKILL");
                 for t in &targets {
@@ -944,7 +989,10 @@ fn handle_skill_command(action: SkillAction) -> Result<()> {
 
 fn print_sessions(items: &[crate::sessions::IdeSession], as_json: bool) -> Result<()> {
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({ "sessions": items }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "sessions": items }))?
+        );
         return Ok(());
     }
     if items.is_empty() {
@@ -994,7 +1042,10 @@ mod tests {
 
     #[test]
     fn fmx_without_args_opens_tui() {
-        assert!(matches!(parse_fmx(&["fmx"]).command, Some(Commands::Tui { .. })));
+        assert!(matches!(
+            parse_fmx(&["fmx"]).command,
+            Some(Commands::Tui { .. })
+        ));
     }
 
     #[test]

@@ -16,8 +16,17 @@ fn base_url() -> String {
 }
 
 pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
-    let amount = v.get("balance").and_then(Value::as_f64).ok_or(FetchError::Format)?;
-    Ok(ProviderData { balance: Some(Balance { amount, currency: "USD".to_string() }), ..Default::default() })
+    let amount = v
+        .get("balance")
+        .and_then(Value::as_f64)
+        .ok_or(FetchError::Format)?;
+    Ok(ProviderData {
+        balance: Some(Balance {
+            amount,
+            currency: "USD".to_string(),
+        }),
+        ..Default::default()
+    })
 }
 
 pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
@@ -25,7 +34,10 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let bearer = format!("Bearer {token}");
     let v = http::get_json(
         &format!("{}/api/profile/balance", base_url()),
-        &[("Authorization", bearer.as_str()), ("User-Agent", "freemux")],
+        &[
+            ("Authorization", bearer.as_str()),
+            ("User-Agent", "freemux"),
+        ],
     )?;
     parse(&v, now)
 }
@@ -38,7 +50,13 @@ mod tests {
     #[test]
     fn parses_balance() {
         let d = parse(&json!({"balance": 4.2}), 0).unwrap();
-        assert_eq!(d.balance, Some(Balance { amount: 4.2, currency: "USD".into() }));
+        assert_eq!(
+            d.balance,
+            Some(Balance {
+                amount: 4.2,
+                currency: "USD".into()
+            })
+        );
         assert_eq!(parse(&json!({}), 0).unwrap_err(), FetchError::Format);
     }
 }

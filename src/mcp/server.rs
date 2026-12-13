@@ -119,7 +119,11 @@ pub fn resolve_run_request(
         args.verify
             .or_else(|| cfg.defaults.verify.clone())
             .filter(|cmd| !cmd.trim().is_empty())
-    } else if args.verify.as_deref().is_some_and(|cmd| !cmd.trim().is_empty()) {
+    } else if args
+        .verify
+        .as_deref()
+        .is_some_and(|cmd| !cmd.trim().is_empty())
+    {
         return Err("Parameter 'verify' requires 'worktree: true'.".to_string());
     } else {
         None
@@ -188,16 +192,19 @@ pub fn resolve_run_request(
 
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdio.
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
+    crate::quota::set_enabled(cfg.quota.enabled);
     let cfg = Arc::new(cfg);
-    crate::quota::enable_background_refresh();
-    tokio::spawn(async {
-        let ready: Vec<BackendKind> = detect_all_backends()
-            .into_iter()
-            .filter(|b| b.available)
-            .map(|b| b.backend)
-            .collect();
-        crate::quota::refresh_many(&ready).await;
-    });
+    if crate::quota::is_enabled() {
+        crate::quota::enable_background_refresh();
+        tokio::spawn(async {
+            let ready: Vec<BackendKind> = detect_all_backends()
+                .into_iter()
+                .filter(|b| b.available)
+                .map(|b| b.backend)
+                .collect();
+            crate::quota::refresh_many(&ready).await;
+        });
+    }
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
 
@@ -308,7 +315,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_backends",
-                "description": "Detect installed external coding CLI backends (opencode, kilo, claude, codex, cline, deepseek, copilot, devin, kiro, agy) and show how Windows shims/binaries are resolved. Each entry has a `quota` object; avoid backends whose quota.level is \"exhausted\".",
+                "description": "Detect installed external coding CLI backends (opencode, kilo, claude, codex, cline, deepseek, copilot, devin, kiro, agy) and show how Windows shims/binaries are resolved. Each entry includes a `capabilities` matrix (`streaming`, `session_resume`, `variant`, `cli_agent`, `file_attach`, `questions`, `thinking_output`, `raw_session_attach`, etc.) and a `quota` object; avoid backends whose quota.level is \"exhausted\".",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -364,7 +371,7 @@ fn handle_tools_list() -> Value {
                         "permission": {
                             "type": "string",
                             "enum": ["read-only", "safe-edit", "yolo"],
-                            "description": "Permission mode for the run (defaults to role/global config, usually read-only)."
+                            "description": "Permission mode for the run (defaults to role/global config, usually read-only; capped by [mcp] max_permission in freemux.toml, safe-edit by default)."
                         },
                         "files": {
                             "type": "array",
@@ -398,7 +405,7 @@ fn handle_tools_list() -> Value {
                         },
                         "verify": {
                             "type": "string",
-                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true. Defaults to [defaults] verify; pass \"\" to skip it. With [defaults] verify_retries set, a failing check is handed back to the same worker to fix that many times before the run is reported. The worktree is a fresh checkout: include dependency install steps if needed."
+                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true (can be disabled for callers via [mcp] allow_verify = false). Defaults to [defaults] verify; pass \"\" to skip it. With [defaults] verify_retries set, a failing check is handed back to the same worker to fix that many times before the run is reported. The worktree is a fresh checkout: include dependency install steps if needed."
                         }
                     },
                     "required": ["prompt", "cwd"]
@@ -560,17 +567,24 @@ fn handle_tools_list() -> Value {
 
 async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let raw_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let raw_args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     match name {
         "list_backends" => {
-            let now = crate::quota::now_unix();
-            let due: Vec<BackendKind> = detect_all_backends()
-                .into_iter()
-                .filter(|b| b.available && crate::quota::STORE.needs_refresh(b.backend, now, 60))
-                .map(|b| b.backend)
-                .collect();
-            crate::quota::refresh_many(&due).await;
+            if crate::quota::is_enabled() {
+                let now = crate::quota::now_unix();
+                let due: Vec<BackendKind> = detect_all_backends()
+                    .into_iter()
+                    .filter(|b| {
+                        b.available && crate::quota::STORE.needs_refresh(b.backend, now, 60)
+                    })
+                    .map(|b| b.backend)
+                    .collect();
+                crate::quota::refresh_many(&due).await;
+            }
             let backends = detect_all_backends();
             let payload = json!({ "backends": backends });
             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -656,7 +670,10 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
             let Some(job_id) = raw_args.get("job_id").and_then(Value::as_str) else {
                 return tool_error("Parameter 'job_id' is required.".to_string());
             };
-            let wait_sec = raw_args.get("wait_sec").and_then(Value::as_u64).unwrap_or(0);
+            let wait_sec = raw_args
+                .get("wait_sec")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             match JOBS.result(job_id, wait_sec).await {
                 Ok((snapshot, Some(mut response))) => {
                     response["_meta"]["job"] = snapshot;
@@ -677,6 +694,33 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
         }
         other => tool_error(format!("Unknown tool: {other}")),
     }
+}
+
+fn validate_mcp_permission(
+    cfg: &AppConfig,
+    permission: PermissionMode,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if permission > cfg.mcp.max_permission {
+        return Err(format!(
+            "{context}: permission '{permission}' exceeds [mcp] max_permission '{}' in freemux.toml.",
+            cfg.mcp.max_permission
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_verify(
+    cfg: &AppConfig,
+    caller_verify: Option<&str>,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if !cfg.mcp.allow_verify && caller_verify.is_some_and(|cmd| !cmd.trim().is_empty()) {
+        return Err(format!(
+            "{context}: custom 'verify' commands are disabled by [mcp] allow_verify = false in freemux.toml."
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -703,6 +747,7 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
     if args.prompt.trim().is_empty() {
         return Err("Parameter 'prompt' must not be empty.".to_string());
     }
+    validate_mcp_verify(cfg, args.verify.as_deref(), "run_chain")?;
     let cwd_path = PathBuf::from(&args.cwd);
     if !cwd_path.is_dir() {
         return Err(format!(
@@ -716,9 +761,14 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             let Some(pipe) = cfg.pipelines.get(&name) else {
                 let known: Vec<&str> = cfg.pipelines.keys().map(String::as_str).collect();
                 let msg = if known.is_empty() {
-                    format!("Pipeline '{name}' not found (no pipelines configured; pass 'steps' instead).")
+                    format!(
+                        "Pipeline '{name}' not found (no pipelines configured; pass 'steps' instead)."
+                    )
                 } else {
-                    format!("Pipeline '{name}' not found. Configured: {}", known.join(", "))
+                    format!(
+                        "Pipeline '{name}' not found. Configured: {}",
+                        known.join(", ")
+                    )
                 };
                 return Err(msg);
             };
@@ -733,11 +783,23 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             for item in arr {
                 match item {
                     Value::String(s) => out.push(parse_step_spec(cfg, &s)?),
-                    other @ Value::Object(_) => match serde_json::from_value::<PipelineStepConfig>(other) {
-                        Ok(step) => out.push(step),
-                        Err(e) => return Err(format!("Invalid pipeline step object: {e}")),
-                    },
-                    _ => return Err("Each item in 'steps' must be a string spec or step object.".to_string()),
+                    other @ Value::Object(_) => {
+                        match serde_json::from_value::<PipelineStepConfig>(other) {
+                            Ok(step) => {
+                                validate_mcp_verify(
+                                    cfg,
+                                    step.verify.as_deref(),
+                                    &format!("Step {}", out.len() + 1),
+                                )?;
+                                out.push(step);
+                            }
+                            Err(e) => return Err(format!("Invalid pipeline step object: {e}")),
+                        }
+                    }
+                    _ => {
+                        return Err("Each item in 'steps' must be a string spec or step object."
+                            .to_string());
+                    }
                 }
             }
             if out.is_empty() {
@@ -752,6 +814,15 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             return Err("Either 'pipeline' or 'steps' must be provided.".to_string());
         }
     };
+
+    for (idx, step) in resolved_steps.iter().enumerate() {
+        let role = step.agent.as_deref().and_then(|name| cfg.agents.get(name));
+        let effective_perm = step
+            .permission
+            .or_else(|| role.and_then(|r| r.permission))
+            .unwrap_or(cfg.defaults.permission);
+        validate_mcp_permission(cfg, effective_perm, &format!("Step {}", idx + 1))?;
+    }
 
     Ok(PipelineRequest {
         pipeline_name,
@@ -820,10 +891,13 @@ fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest,
             }
         }
         let explicit_label = obj.get("label").and_then(Value::as_str).map(str::to_string);
-        let run_args: RunAgentArgs = serde_json::from_value(task)
-            .map_err(|e| format!("Invalid task {}: {e}", idx + 1))?;
+        let run_args: RunAgentArgs =
+            serde_json::from_value(task).map_err(|e| format!("Invalid task {}: {e}", idx + 1))?;
+        let task_ctx = format!("Task {}", idx + 1);
+        validate_mcp_verify(cfg, run_args.verify.as_deref(), &task_ctx)?;
         let request =
             resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
+        validate_mcp_permission(cfg, request.permission, &task_ctx)?;
         let label = explicit_label.unwrap_or_else(|| match &request.agent_name {
             Some(agent) => format!("{}:{agent}", idx + 1),
             None => format!("{}:{}", idx + 1, request.backend),
@@ -878,7 +952,10 @@ fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedR
         "run_agent" => {
             let parsed: RunAgentArgs = serde_json::from_value(raw_args)
                 .map_err(|e| format!("Invalid arguments for run_agent: {e}"))?;
-            Ok(PreparedRun::Agent(Box::new(resolve_run_request(cfg, parsed)?)))
+            validate_mcp_verify(cfg, parsed.verify.as_deref(), "run_agent")?;
+            let req = resolve_run_request(cfg, parsed)?;
+            validate_mcp_permission(cfg, req.permission, "run_agent")?;
+            Ok(PreparedRun::Agent(Box::new(req)))
         }
         "run_chain" => Ok(PreparedRun::Chain(Box::new(prepare_chain(cfg, raw_args)?))),
         "run_parallel" => Ok(PreparedRun::Parallel(prepare_parallel(cfg, raw_args)?)),
@@ -975,9 +1052,10 @@ mod tests {
         .await;
         assert!(notif.is_none());
 
-        let ping = handle_jsonrpc_message(&cfg, json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
-            .await
-            .unwrap();
+        let ping =
+            handle_jsonrpc_message(&cfg, json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+                .await
+                .unwrap();
         assert_eq!(ping["result"], json!({}));
 
         let list = handle_jsonrpc_message(
@@ -1020,7 +1098,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listed["result"]["isError"], false);
-        assert_eq!(listed["result"]["structuredContent"]["pipelines"][0]["name"], "demo");
+        assert_eq!(
+            listed["result"]["structuredContent"]["pipelines"][0]["name"],
+            "demo"
+        );
 
         let invalid = handle_jsonrpc_message(
             &cfg,
@@ -1087,7 +1168,10 @@ mod tests {
     fn verify_requires_worktree_and_falls_back_to_defaults() {
         let mut cfg = AppConfig::default();
         cfg.defaults.verify = Some("cargo test".to_string());
-        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let base = json!({ "backend": "opencode", "prompt": "hi", "cwd": cwd });
 
         let mut no_wt = base.clone();
@@ -1095,12 +1179,14 @@ mod tests {
         let err = resolve_run_request(&cfg, serde_json::from_value(no_wt).unwrap()).unwrap_err();
         assert!(err.contains("requires 'worktree"));
 
-        let plain = resolve_run_request(&cfg, serde_json::from_value(base.clone()).unwrap()).unwrap();
+        let plain =
+            resolve_run_request(&cfg, serde_json::from_value(base.clone()).unwrap()).unwrap();
         assert_eq!(plain.verify, None);
 
         let mut wt = base.clone();
         wt["worktree"] = json!(true);
-        let with_default = resolve_run_request(&cfg, serde_json::from_value(wt.clone()).unwrap()).unwrap();
+        let with_default =
+            resolve_run_request(&cfg, serde_json::from_value(wt.clone()).unwrap()).unwrap();
         assert_eq!(with_default.verify.as_deref(), Some("cargo test"));
 
         wt["verify"] = json!("");
@@ -1111,7 +1197,10 @@ mod tests {
     #[test]
     fn edit_runs_get_the_testing_instruction_unless_disabled() {
         let mut cfg = AppConfig::default();
-        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let args = |permission: &str| {
             serde_json::from_value::<RunAgentArgs>(json!({
                 "backend": "opencode", "prompt": "add login", "cwd": cwd, "permission": permission
@@ -1120,7 +1209,10 @@ mod tests {
         };
 
         // Read-only runs cannot write tests, so their prompt is left alone.
-        assert_eq!(resolve_run_request(&cfg, args("read-only")).unwrap().prompt, "add login");
+        assert_eq!(
+            resolve_run_request(&cfg, args("read-only")).unwrap().prompt,
+            "add login"
+        );
 
         for permission in ["safe-edit", "yolo"] {
             let prompt = resolve_run_request(&cfg, args(permission)).unwrap().prompt;
@@ -1130,7 +1222,10 @@ mod tests {
         }
 
         cfg.defaults.write_tests = false;
-        assert_eq!(resolve_run_request(&cfg, args("safe-edit")).unwrap().prompt, "add login");
+        assert_eq!(
+            resolve_run_request(&cfg, args("safe-edit")).unwrap().prompt,
+            "add login"
+        );
     }
 
     #[test]
@@ -1138,7 +1233,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.defaults.verify = Some("cargo test".to_string());
         cfg.defaults.verify_retries = 2;
-        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let base = json!({ "backend": "opencode", "prompt": "hi", "cwd": cwd });
         let resolve = |cfg: &AppConfig, args: Value| {
             resolve_run_request(cfg, serde_json::from_value(args).unwrap()).unwrap()
@@ -1165,7 +1263,10 @@ mod tests {
     #[tokio::test]
     async fn run_parallel_expands_backends_and_validates() {
         let cfg = AppConfig::default();
-        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         let prepared = prepare_parallel(
             &cfg,
@@ -1185,9 +1286,12 @@ mod tests {
         assert_eq!(prepared.tasks[1].request.prompt, "review");
         assert_eq!(prepared.max_concurrency, 3);
 
-        let empty = handle_jsonrpc_message(&cfg, call("run_parallel", json!({ "prompt": "x", "cwd": cwd })))
-            .await
-            .unwrap();
+        let empty = handle_jsonrpc_message(
+            &cfg,
+            call("run_parallel", json!({ "prompt": "x", "cwd": cwd })),
+        )
+        .await
+        .unwrap();
         assert_eq!(empty["result"]["isError"], true);
     }
 
@@ -1226,13 +1330,18 @@ mod tests {
         assert_eq!(finished["result"]["_meta"]["job"]["status"], "failed");
         assert_eq!(finished["result"]["isError"], true);
 
-        let listed = handle_jsonrpc_message(&cfg, call("job_status", json!({}))).await.unwrap();
-        let jobs = listed["result"]["structuredContent"]["jobs"].as_array().unwrap();
-        assert!(jobs.iter().any(|j| j["job_id"] == job_id));
-
-        let missing = handle_jsonrpc_message(&cfg, call("job_result", json!({ "job_id": "job_nope" })))
+        let listed = handle_jsonrpc_message(&cfg, call("job_status", json!({})))
             .await
             .unwrap();
+        let jobs = listed["result"]["structuredContent"]["jobs"]
+            .as_array()
+            .unwrap();
+        assert!(jobs.iter().any(|j| j["job_id"] == job_id));
+
+        let missing =
+            handle_jsonrpc_message(&cfg, call("job_result", json!({ "job_id": "job_nope" })))
+                .await
+                .unwrap();
         assert_eq!(missing["result"]["isError"], true);
     }
 
@@ -1249,5 +1358,220 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(desc.contains("quota.level"));
+        assert!(desc.contains("capabilities"));
+    }
+
+    #[test]
+    fn mcp_permission_ceiling_blocks_yolo_by_default_across_run_tools() {
+        use crate::config::{AgentRoleConfig, PipelineConfig};
+
+        let mut cfg = AppConfig::default();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Direct CLI/TUI resolution stays unrestricted.
+        let cli_req = resolve_run_request(
+            &cfg,
+            serde_json::from_value(json!({
+                "backend": "opencode",
+                "prompt": "edit",
+                "cwd": cwd,
+                "permission": "yolo"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cli_req.permission, PermissionMode::Yolo);
+
+        // MCP run_agent allows safe-edit / read-only, rejects yolo.
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "edit", "cwd": cwd, "permission": "safe-edit" })
+            )
+            .is_ok()
+        );
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "edit", "cwd": cwd, "permission": "yolo" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("max_permission"), "{err}");
+
+        // MCP run_chain rejects inline yolo shorthand and named pipelines with a yolo role.
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "steps": "deepseek->opencode:yolo", "prompt": "fix", "cwd": cwd }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("max_permission"), "{err}");
+
+        cfg.agents.insert(
+            "unsafe_worker".to_string(),
+            AgentRoleConfig {
+                description: None,
+                backend: BackendKind::Opencode,
+                model: None,
+                cli_agent: None,
+                variant: None,
+                permission: Some(PermissionMode::Yolo),
+                prompt_file: None,
+                system_prompt: None,
+                timeout_sec: None,
+                isolate_state: None,
+                fallback: Vec::new(),
+            },
+        );
+        cfg.pipelines.insert(
+            "unsafe_pipe".to_string(),
+            PipelineConfig {
+                description: None,
+                stop_on_error: true,
+                steps: vec![PipelineStepConfig {
+                    agent: Some("unsafe_worker".to_string()),
+                    ..Default::default()
+                }],
+            },
+        );
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "pipeline": "unsafe_pipe", "prompt": "fix", "cwd": cwd }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("max_permission"), "{err}");
+
+        // MCP run_parallel rejects yolo tasks.
+        let err = prepare_run(
+            &cfg,
+            "run_parallel",
+            json!({ "backends": ["opencode"], "prompt": "fix", "cwd": cwd, "permission": "yolo" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("max_permission"), "{err}");
+
+        // Raising max_permission to yolo permits it; lowering to read-only blocks safe-edit.
+        cfg.mcp.max_permission = PermissionMode::Yolo;
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "edit", "cwd": cwd, "permission": "yolo" })
+            )
+            .is_ok()
+        );
+        cfg.mcp.max_permission = PermissionMode::ReadOnly;
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "edit", "cwd": cwd, "permission": "safe-edit" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("max_permission"), "{err}");
+    }
+
+    #[test]
+    fn mcp_allow_verify_false_blocks_caller_verify_but_keeps_trusted_config_verify() {
+        use crate::config::PipelineConfig;
+
+        let mut cfg = AppConfig::default();
+        cfg.defaults.verify = Some("cargo test".to_string());
+        cfg.mcp.allow_verify = false;
+        cfg.pipelines.insert(
+            "trusted".to_string(),
+            PipelineConfig {
+                description: None,
+                stop_on_error: true,
+                steps: vec![PipelineStepConfig {
+                    backend: Some(BackendKind::Opencode),
+                    worktree: true,
+                    verify: Some("cargo test".to_string()),
+                    ..Default::default()
+                }],
+            },
+        );
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Caller-provided custom verify is rejected across all three run tools.
+        let err = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "worktree": true, "verify": "whoami" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_verify"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({ "steps": "opencode", "prompt": "x", "cwd": cwd, "worktree": true, "verify": "whoami" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_verify"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_chain",
+            json!({
+                "steps": [{ "backend": "opencode", "worktree": true, "verify": "whoami" }],
+                "prompt": "x",
+                "cwd": cwd
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_verify"), "{err}");
+
+        let err = prepare_run(
+            &cfg,
+            "run_parallel",
+            json!({ "backends": ["opencode"], "prompt": "x", "cwd": cwd, "worktree": true, "verify": "whoami" }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_verify"), "{err}");
+
+        // Omitted verify (inherits [defaults] verify) and "" (disables default) still succeed,
+        // as does a trusted named pipeline with its own configured step verify.
+        let Ok(PreparedRun::Agent(req)) = prepare_run(
+            &cfg,
+            "run_agent",
+            json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "worktree": true }),
+        ) else {
+            panic!("expected agent run");
+        };
+        assert_eq!(req.verify.as_deref(), Some("cargo test"));
+
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_agent",
+                json!({ "backend": "opencode", "prompt": "x", "cwd": cwd, "worktree": true, "verify": "" })
+            )
+            .is_ok()
+        );
+        assert!(
+            prepare_run(
+                &cfg,
+                "run_chain",
+                json!({ "pipeline": "trusted", "prompt": "x", "cwd": cwd })
+            )
+            .is_ok()
+        );
     }
 }

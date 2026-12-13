@@ -156,11 +156,7 @@ impl ThemeKind {
 
     /// 1-based position in `ThemeKind::ALL`.
     pub fn index_1_based(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|&t| t == self)
-            .unwrap_or(0)
-            + 1
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0) + 1
     }
 
     /// Cycles to the next (`forward == true`) or previous (`forward == false`) theme.
@@ -786,8 +782,14 @@ mod tests {
         assert_eq!(visited.len(), 22);
         assert_eq!(ThemeKind::TokyoNight.cycle(false), ThemeKind::GruvboxLight);
         assert_eq!(ThemeKind::from_slug("unknown-theme"), None);
-        assert_eq!(ThemeKind::from_slug("dracula-vivid"), Some(ThemeKind::DraculaVivid));
-        assert_eq!(ThemeKind::from_slug("matrix phosphor"), Some(ThemeKind::MatrixPhosphor));
+        assert_eq!(
+            ThemeKind::from_slug("dracula-vivid"),
+            Some(ThemeKind::DraculaVivid)
+        );
+        assert_eq!(
+            ThemeKind::from_slug("matrix phosphor"),
+            Some(ThemeKind::MatrixPhosphor)
+        );
     }
 
     #[test]

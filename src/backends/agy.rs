@@ -182,7 +182,10 @@ pub fn parse_agy_output(stdout: &str) -> ParsedAgyOutput {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        status: val.get("status").and_then(Value::as_str).map(str::to_string),
+        status: val
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
@@ -247,7 +250,10 @@ mod tests {
         req.cli_agent = Some("reviewer".to_string());
         req.session_id = Some("conv-1".to_string());
         let args = build_agy_args(&req);
-        assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon-high"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "gemini-4-neon-high"])
+        );
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(args.windows(2).any(|w| w == ["--agent", "reviewer"]));
         assert!(args.windows(2).any(|w| w == ["--conversation", "conv-1"]));

@@ -34,19 +34,30 @@ pub fn project_of(cwd: Option<&str>) -> Project {
     }
     if path.is_empty() {
         let name = "No project".to_string();
-        return Project { key: String::new(), name, path };
+        return Project {
+            key: String::new(),
+            name,
+            path,
+        };
     }
     // freemux deletes its own worktrees after the run, so their folder names say nothing.
-    let own_worktree = |part: &str| {
-        part.starts_with("freemux-wt-") || part.starts_with("agentmux-wt-")
-    };
+    let own_worktree =
+        |part: &str| part.starts_with("freemux-wt-") || part.starts_with("agentmux-wt-");
     if path.split('/').any(own_worktree) {
         let name = "freemux worktrees".to_string();
-        return Project { key: name.clone(), name, path: String::new() };
+        return Project {
+            key: name.clone(),
+            name,
+            path: String::new(),
+        };
     }
     // Windows paths ignore case.
     let windows = path.as_bytes().get(1) == Some(&b':');
-    let key = if windows { path.to_lowercase() } else { path.clone() };
+    let key = if windows {
+        path.to_lowercase()
+    } else {
+        path.clone()
+    };
     let name = match path.rsplit('/').next() {
         Some(name) if !name.is_empty() => name.to_string(),
         _ => path.clone(),
@@ -60,7 +71,12 @@ mod tests {
 
     #[test]
     fn a_project_is_named_after_its_folder() {
-        for cwd in ["E:\\work\\shop", "E:/work/shop/", "\\\\?\\E:\\work\\shop", "/home/me/shop"] {
+        for cwd in [
+            "E:\\work\\shop",
+            "E:/work/shop/",
+            "\\\\?\\E:\\work\\shop",
+            "/home/me/shop",
+        ] {
             assert_eq!(project_of(Some(cwd)).name, "shop", "{cwd}");
         }
     }
@@ -68,12 +84,18 @@ mod tests {
     #[test]
     fn claude_worktrees_and_other_spellings_are_the_same_project() {
         let repo = project_of(Some("E:\\agentmux"));
-        for cwd in ["e:/agentmux/", "E:\\agentmux\\.claude\\worktrees\\brave-fox"] {
+        for cwd in [
+            "e:/agentmux/",
+            "E:\\agentmux\\.claude\\worktrees\\brave-fox",
+        ] {
             assert_eq!(project_of(Some(cwd)).key, repo.key, "{cwd}");
         }
         assert_ne!(project_of(Some("E:\\shop")).key, repo.key);
         // Unix paths are case-sensitive.
-        assert_ne!(project_of(Some("/w/App")).key, project_of(Some("/w/app")).key);
+        assert_ne!(
+            project_of(Some("/w/App")).key,
+            project_of(Some("/w/app")).key
+        );
     }
 
     #[test]
@@ -90,7 +112,10 @@ mod tests {
     fn a_session_without_a_folder_has_no_project() {
         for cwd in [None, Some(""), Some("  ")] {
             let project = project_of(cwd);
-            assert_eq!((project.key.as_str(), project.name.as_str()), ("", "No project"));
+            assert_eq!(
+                (project.key.as_str(), project.name.as_str()),
+                ("", "No project")
+            );
         }
     }
 }

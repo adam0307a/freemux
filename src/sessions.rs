@@ -113,6 +113,24 @@ impl IdeKind {
             IdeKind::Deepseek => "deepseek",
         }
     }
+
+    /// Corresponding execution backend, or `None` for freemux's own `[MUX]` threads.
+    pub const fn backend(self) -> Option<crate::backends::BackendKind> {
+        use crate::backends::BackendKind;
+        match self {
+            IdeKind::Antigravity => Some(BackendKind::Agy),
+            IdeKind::Claude => Some(BackendKind::Claude),
+            IdeKind::Codex => Some(BackendKind::Codex),
+            IdeKind::Freemux => None,
+            IdeKind::Opencode => Some(BackendKind::Opencode),
+            IdeKind::Kilo => Some(BackendKind::Kilo),
+            IdeKind::Cline => Some(BackendKind::Cline),
+            IdeKind::Copilot => Some(BackendKind::Copilot),
+            IdeKind::Devin => Some(BackendKind::Devin),
+            IdeKind::Kiro => Some(BackendKind::Kiro),
+            IdeKind::Deepseek => Some(BackendKind::Deepseek),
+        }
+    }
 }
 
 impl fmt::Display for IdeKind {
@@ -139,7 +157,11 @@ impl FromStr for IdeKind {
             "deepseek" | "dsh" => Ok(IdeKind::Deepseek),
             other => Err(anyhow!(
                 "Unknown source '{other}'. Expected one of: {}",
-                IdeKind::all().iter().map(|k| k.slug()).collect::<Vec<_>>().join(", ")
+                IdeKind::all()
+                    .iter()
+                    .map(|k| k.slug())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
         }
     }
@@ -255,7 +277,12 @@ pub fn discover_per_source_each(per_source: usize, on_source: impl Fn(Vec<IdeSes
     let Some(home) = home_dir() else {
         return;
     };
-    scan_sources_each(&cli::Roots::from_env(home), IdeKind::all(), per_source, &on_source);
+    scan_sources_each(
+        &cli::Roots::from_env(home),
+        IdeKind::all(),
+        per_source,
+        &on_source,
+    );
 }
 
 /// Scan the given sources side by side, one thread each.
@@ -373,10 +400,11 @@ pub fn export_session_context(
 ) -> Result<PathBuf> {
     if raw {
         // Databases hold every session in one file, and DeepSeek logs are compressed.
-        if matches!(
-            session.ide,
-            IdeKind::Opencode | IdeKind::Kilo | IdeKind::Devin | IdeKind::Deepseek
-        ) {
+        if session
+            .ide
+            .backend()
+            .is_some_and(|b| !b.capabilities().raw_session_attach)
+        {
             bail!(
                 "--raw is not available for {}: it has no per-session text log. Omit --raw.",
                 session.ide.label()
@@ -412,7 +440,10 @@ pub fn extract_clean_markdown(
             crate::memory::MemoryMode::Thread,
         )
         .unwrap_or_else(|| {
-            format!("# freemux Thread ({})\n\n_(empty thread)_\n", session.short_id)
+            format!(
+                "# freemux Thread ({})\n\n_(empty thread)_\n",
+                session.short_id
+            )
         }));
     }
     if session.ide.is_worker_cli() {
@@ -509,7 +540,7 @@ fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
             candidates.push((mtime, meta.len(), id, log));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let mut workspaces = antigravity_workspaces(home);
     let mut out = Vec::new();
@@ -542,14 +573,17 @@ fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
 fn antigravity_workspaces(home: &Path) -> HashMap<String, String> {
     let mut workspaces = HashMap::new();
     for app in ["antigravity", "antigravity-cli"] {
-        let db = home.join(".gemini").join(app).join("conversation_summaries.db");
+        let db = home
+            .join(".gemini")
+            .join(app)
+            .join("conversation_summaries.db");
         if !db.is_file() {
             continue;
         }
         let mut read = || -> Result<()> {
             let conn = cli::open_db(&db)?;
-            let mut query = conn
-                .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")?;
+            let mut query =
+                conn.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")?;
             let rows = query.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -633,7 +667,7 @@ fn scan_claude_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let mut out = Vec::new();
     for (modified_unix, size_bytes, id, source_path) in candidates {
@@ -679,7 +713,7 @@ fn scan_codex_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
             candidates.push((file_mtime_unix(&meta), meta.len(), id, path));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let mut out = Vec::new();
     for (modified_unix, size_bytes, id, source_path) in candidates {
@@ -724,7 +758,7 @@ fn scan_freemux_sessions(max_real: usize) -> Vec<IdeSession> {
             Some((file_mtime_unix(&meta), meta.len(), p))
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let mut out = Vec::new();
     for (modified_unix, size_bytes, source_path) in candidates {
@@ -1006,7 +1040,10 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
             {
                 match payload.get("type").and_then(Value::as_str).unwrap_or("") {
                     "function_call" | "custom_tool_call" => {
-                        let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
                         let args = payload
                             .get("arguments")
                             .or_else(|| payload.get("input"))
@@ -1033,29 +1070,27 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, mode: ContextMode, out: &mut 
                 }
             }
         }
-        IdeKind::Freemux => {
-            if v.get("type").and_then(Value::as_str) == Some("turn") {
-                if let Some(prompt) = v.get("prompt").and_then(Value::as_str) {
-                    let trimmed = prompt.trim();
-                    if !trimmed.is_empty() {
-                        out.push(Turn {
-                            role: "User",
-                            text: trimmed.to_string(),
-                        });
-                    }
+        IdeKind::Freemux if v.get("type").and_then(Value::as_str) == Some("turn") => {
+            if let Some(prompt) = v.get("prompt").and_then(Value::as_str) {
+                let trimmed = prompt.trim();
+                if !trimmed.is_empty() {
+                    out.push(Turn {
+                        role: "User",
+                        text: trimmed.to_string(),
+                    });
                 }
-                if let Some(result) = v.get("result").and_then(Value::as_str) {
-                    let trimmed = result.trim();
-                    if !trimmed.is_empty() {
-                        let backend = v
-                            .get("backend")
-                            .and_then(Value::as_str)
-                            .unwrap_or("freemux");
-                        out.push(Turn {
-                            role: "Assistant",
-                            text: format!("[{backend}] {trimmed}"),
-                        });
-                    }
+            }
+            if let Some(result) = v.get("result").and_then(Value::as_str) {
+                let trimmed = result.trim();
+                if !trimmed.is_empty() {
+                    let backend = v
+                        .get("backend")
+                        .and_then(Value::as_str)
+                        .unwrap_or("freemux");
+                    out.push(Turn {
+                        role: "Assistant",
+                        text: format!("[{backend}] {trimmed}"),
+                    });
                 }
             }
         }
@@ -1156,7 +1191,9 @@ fn strip_antigravity_user_wrappers(raw: &str) -> String {
     }
     // Skip pure system/context compaction messages without a user request.
     let trimmed = raw.trim();
-    if trimmed.starts_with("<CONTEXT_SUMMARY>") || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>") {
+    if trimmed.starts_with("<CONTEXT_SUMMARY>")
+        || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
+    {
         return String::new();
     }
     trimmed.to_string()
@@ -1392,7 +1429,10 @@ mod tests {
             seen.push(mode.label());
             mode = mode.toggle();
         }
-        assert_eq!(seen, ["Chat only", "Full trace", "Full history", "Chat only"]);
+        assert_eq!(
+            seen,
+            ["Chat only", "Full trace", "Full history", "Chat only"]
+        );
     }
 
     #[test]
@@ -1409,7 +1449,8 @@ mod tests {
                 {"type":"tool_result","content": long(3_000, "OUTPUT_END")}]}}),
         ];
         for _ in 0..100 {
-            lines.push(json!({"type":"assistant","message":{"content": long(4_000, "FILLER_END")}}));
+            lines
+                .push(json!({"type":"assistant","message":{"content": long(4_000, "FILLER_END")}}));
         }
         let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
         let session = session_at(IdeKind::Claude, PathBuf::from("session.jsonl"));
@@ -1497,7 +1538,10 @@ mod tests {
 
     fn copilot_session(home: &Path, id: &str) -> PathBuf {
         write_lines(
-            home.join(".copilot").join("session-state").join(id).join("events.jsonl"),
+            home.join(".copilot")
+                .join("session-state")
+                .join(id)
+                .join("events.jsonl"),
             "{\"type\":\"user.message\",\"data\":{\"content\":\"hello from copilot\"}}
 ",
         )
@@ -1510,8 +1554,13 @@ mod tests {
         let found = scan_sources(&cli::Roots::under(home.path()), &[IdeKind::Copilot], 10);
         let md = extract_clean_markdown(&found[0], ContextMode::ChatOnly, 10_000).unwrap();
         assert!(md.contains("Source IDE: copilot"), "{md}");
-        assert!(md.contains("## 1. User
-hello from copilot"), "{md}");
+        assert!(
+            md.contains(
+                "## 1. User
+hello from copilot"
+            ),
+            "{md}"
+        );
     }
 
     #[test]
@@ -1526,8 +1575,14 @@ hello from copilot"), "{md}");
             modified_unix: 0,
             size_bytes: 0,
         };
-        for ide in [IdeKind::Opencode, IdeKind::Kilo, IdeKind::Devin, IdeKind::Deepseek] {
-            let err = export_session_context(&session(ide), ContextMode::ChatOnly, true).unwrap_err();
+        for ide in [
+            IdeKind::Opencode,
+            IdeKind::Kilo,
+            IdeKind::Devin,
+            IdeKind::Deepseek,
+        ] {
+            let err =
+                export_session_context(&session(ide), ContextMode::ChatOnly, true).unwrap_err();
             assert!(err.to_string().contains("--raw"), "{err}");
         }
         let plain = export_session_context(&session(IdeKind::Copilot), ContextMode::ChatOnly, true);
@@ -1594,7 +1649,11 @@ hello from copilot"), "{md}");
         copilot_session(home.path(), "c1");
         copilot_session(home.path(), "c2");
         write_lines(
-            home.path().join(".claude").join("projects").join("p").join("abc.jsonl"),
+            home.path()
+                .join(".claude")
+                .join("projects")
+                .join("p")
+                .join("abc.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}
 ",
         );
@@ -1613,7 +1672,11 @@ hello from copilot"), "{md}");
         let home = tempfile::tempdir().unwrap();
         copilot_session(home.path(), "c1");
         write_lines(
-            home.path().join(".claude").join("projects").join("p").join("abc.jsonl"),
+            home.path()
+                .join(".claude")
+                .join("projects")
+                .join("p")
+                .join("abc.jsonl"),
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
         );
         let batches = std::sync::Mutex::new(Vec::new());
@@ -1624,8 +1687,12 @@ hello from copilot"), "{md}");
             &|batch: Vec<IdeSession>| batches.lock().unwrap().push(batch),
         );
         // Cline has nothing here, so it hands over nothing.
-        let mut sources: Vec<&str> =
-            batches.into_inner().unwrap().iter().map(|b| b[0].ide.slug()).collect();
+        let mut sources: Vec<&str> = batches
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(|b| b[0].ide.slug())
+            .collect();
         sources.sort_unstable();
         assert_eq!(sources, ["claude", "copilot"]);
     }
@@ -1688,7 +1755,8 @@ hello from copilot"), "{md}");
 
     #[test]
     fn redacts_multiple_secret_formats() {
-        let s = "or=sk-or-v1-aaaaaaaaaaaaaaaaaaaa gh=gho_bbbbbbbbbbbbbbbbbbbb g=AIzaSyCCCCCCCCCCCCCCCC";
+        let s =
+            "or=sk-or-v1-aaaaaaaaaaaaaaaaaaaa gh=gho_bbbbbbbbbbbbbbbbbbbb g=AIzaSyCCCCCCCCCCCCCCCC";
         let r = redact_secrets(s);
         assert_eq!(r, "or=[REDACTED] gh=[REDACTED] g=[REDACTED]");
     }
@@ -1807,7 +1875,11 @@ hello from copilot"), "{md}");
             &turns,
             ContextMode::FullTrace.default_max_chars(),
         );
-        assert!(full.contains("Entries included: all 70"), "{}", &full[..300]);
+        assert!(
+            full.contains("Entries included: all 70"),
+            "{}",
+            &full[..300]
+        );
 
         let chat = format_turns_markdown(
             &session,
@@ -1816,5 +1888,23 @@ hello from copilot"), "{md}");
             ContextMode::ChatOnly.default_max_chars(),
         );
         assert!(chat.contains("Entries included: first"), "{}", &chat[..300]);
+    }
+
+    #[test]
+    fn ide_kind_backend_mapping_agrees_with_raw_attach_capability() {
+        for &ide in IdeKind::all() {
+            match ide {
+                IdeKind::Freemux => assert!(ide.backend().is_none()),
+                other => {
+                    let b = other.backend().expect("mapped backend");
+                    let raw_ok = b.capabilities().raw_session_attach;
+                    let expected_raw_ok = !matches!(
+                        other,
+                        IdeKind::Opencode | IdeKind::Kilo | IdeKind::Devin | IdeKind::Deepseek
+                    );
+                    assert_eq!(raw_ok, expected_raw_ok, "{other:?}");
+                }
+            }
+        }
     }
 }

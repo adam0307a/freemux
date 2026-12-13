@@ -299,6 +299,7 @@ mod tests {
                 program: None,
                 prefix_args: Vec::new(),
                 resolution_kind: None,
+                capabilities: backend.capabilities(),
                 quota: None,
             })
             .collect()
@@ -319,40 +320,82 @@ mod tests {
             .available = true;
 
         let targets = discover_skill_targets_in(home, &backends);
-        let claude = targets.iter().find(|t| t.target == SkillTargetKind::Claude).unwrap();
-        let kilo = targets.iter().find(|t| t.target == SkillTargetKind::Kilo).unwrap();
-        let codex = targets.iter().find(|t| t.target == SkillTargetKind::Codex).unwrap();
+        let claude = targets
+            .iter()
+            .find(|t| t.target == SkillTargetKind::Claude)
+            .unwrap();
+        let kilo = targets
+            .iter()
+            .find(|t| t.target == SkillTargetKind::Kilo)
+            .unwrap();
+        let codex = targets
+            .iter()
+            .find(|t| t.target == SkillTargetKind::Codex)
+            .unwrap();
         assert!(claude.detected);
         assert!(kilo.detected);
         assert!(!codex.detected);
         assert_eq!(claude.status, SkillInstallStatus::NotInstalled);
 
         install_skill_to(&claude.skill_path).unwrap();
-        assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::Installed);
+        assert_eq!(
+            status_for_path(&claude.skill_path),
+            SkillInstallStatus::Installed
+        );
 
         // CRLF variant still counts as up-to-date.
-        let crlf = EMBEDDED_SKILL_MD.replace("\r\n", "\n").replace('\n', "\r\n");
+        let crlf = EMBEDDED_SKILL_MD
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
         std::fs::write(&claude.skill_path, crlf).unwrap();
-        assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::Installed);
+        assert_eq!(
+            status_for_path(&claude.skill_path),
+            SkillInstallStatus::Installed
+        );
 
         // Divergent file is reported as outdated until reinstalled.
         std::fs::write(&claude.skill_path, "# stale\n").unwrap();
-        assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::Outdated);
+        assert_eq!(
+            status_for_path(&claude.skill_path),
+            SkillInstallStatus::Outdated
+        );
 
         assert!(remove_skill_at(&claude.skill_path).unwrap());
-        assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::NotInstalled);
+        assert_eq!(
+            status_for_path(&claude.skill_path),
+            SkillInstallStatus::NotInstalled
+        );
         assert!(!remove_skill_at(&claude.skill_path).unwrap());
     }
 
     #[test]
     fn parses_skill_target_aliases() {
-        assert_eq!(SkillTargetKind::from_str("agy").unwrap(), SkillTargetKind::Antigravity);
-        assert_eq!(SkillTargetKind::from_str("claude-code").unwrap(), SkillTargetKind::Claude);
-        assert_eq!(SkillTargetKind::from_str("dsh").unwrap(), SkillTargetKind::Deepseek);
-        assert_eq!(SkillTargetKind::from_str(".agents").unwrap(), SkillTargetKind::SharedAgents);
+        assert_eq!(
+            SkillTargetKind::from_str("agy").unwrap(),
+            SkillTargetKind::Antigravity
+        );
+        assert_eq!(
+            SkillTargetKind::from_str("claude-code").unwrap(),
+            SkillTargetKind::Claude
+        );
+        assert_eq!(
+            SkillTargetKind::from_str("dsh").unwrap(),
+            SkillTargetKind::Deepseek
+        );
+        assert_eq!(
+            SkillTargetKind::from_str(".agents").unwrap(),
+            SkillTargetKind::SharedAgents
+        );
         assert!(SkillTargetKind::from_str("unknown").is_err());
 
         let proj = project_skill_path(Path::new("E:/demo"));
-        assert!(proj.ends_with(Path::new(".agents").join("skills").join("freemux").join("SKILL.md")));
+        assert!(
+            proj.ends_with(
+                Path::new(".agents")
+                    .join("skills")
+                    .join("freemux")
+                    .join("SKILL.md")
+            )
+        );
     }
 }

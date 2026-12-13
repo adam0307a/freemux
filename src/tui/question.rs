@@ -99,7 +99,9 @@ impl QuestionPanel {
     }
 
     pub fn is_picked(&self, tab: usize, value: &str) -> bool {
-        self.answers.get(tab).is_some_and(|a| a.iter().any(|v| v == value))
+        self.answers
+            .get(tab)
+            .is_some_and(|a| a.iter().any(|v| v == value))
     }
 
     pub fn hint(&self) -> &'static str {
@@ -148,7 +150,11 @@ impl QuestionPanel {
                 }
                 KeyCode::Tab => {
                     let back = key.modifiers.contains(KeyModifiers::SHIFT);
-                    self.set_tab(if back { (self.tab + tabs - 1) % tabs } else { (self.tab + 1) % tabs });
+                    self.set_tab(if back {
+                        (self.tab + tabs - 1) % tabs
+                    } else {
+                        (self.tab + 1) % tabs
+                    });
                     return QuestionOutcome::Pending;
                 }
                 KeyCode::BackTab => {
@@ -196,7 +202,13 @@ impl QuestionPanel {
         if self.editing {
             let flat: String = text
                 .chars()
-                .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+                .map(|c| {
+                    if c == '\n' || c == '\r' || c == '\t' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             self.input.push_str(&flat);
         }

@@ -112,7 +112,7 @@ impl PipelineResult {
 
     /// Adapt this pipeline run into a `RunResult` for TUI Result/History/F6/Dual-Memory.
     #[cfg_attr(not(feature = "tui"), allow(dead_code))]
-    pub fn into_run_result(&self) -> RunResult {
+    pub fn to_run_result(&self) -> RunResult {
         let last = self.steps.last();
         let backend = last.map(|s| s.backend).unwrap_or(BackendKind::Opencode);
         let model = last.and_then(|s| s.model.clone());
@@ -154,7 +154,10 @@ impl PipelineResult {
 
 /// Resolve either a named `[pipelines.<name>]` from `AppConfig` or an inline chain shorthand
 /// such as `"deepseek->opencode->claude"` or `"investigator,implementer:safe-edit"`.
-pub fn parse_chain_spec(cfg: &AppConfig, spec: &str) -> std::result::Result<Vec<PipelineStepConfig>, String> {
+pub fn parse_chain_spec(
+    cfg: &AppConfig,
+    spec: &str,
+) -> std::result::Result<Vec<PipelineStepConfig>, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("Chain specification must not be empty.".to_string());
@@ -182,12 +185,15 @@ pub fn parse_chain_spec(cfg: &AppConfig, spec: &str) -> std::result::Result<Vec<
     }
 
     if steps.is_empty() {
-        return Err(format!("Chain specification '{trimmed}' yielded zero steps."));
+        return Err(format!(
+            "Chain specification '{trimmed}' yielded zero steps."
+        ));
     }
     Ok(steps)
 }
 
 /// Resolve either a named pipeline in `AppConfig` or an inline shorthand spec, preserving config flags.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub fn resolve_pipeline_spec(
     cfg: &AppConfig,
     spec: &str,
@@ -214,14 +220,20 @@ pub fn resolve_pipeline_spec(
 ///
 /// Exact permission suffixes `:read-only`, `:safe-edit`, and `:yolo` are stripped from the end
 /// of the header so model identifiers containing colons (e.g. `ollama:qwen2.5`) stay intact.
-pub fn parse_step_spec(cfg: &AppConfig, raw: &str) -> std::result::Result<PipelineStepConfig, String> {
+pub fn parse_step_spec(
+    cfg: &AppConfig,
+    raw: &str,
+) -> std::result::Result<PipelineStepConfig, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Empty pipeline step specification.".to_string());
     }
 
     let (header_raw, prompt) = match trimmed.split_once('=') {
-        Some((h, p)) => (h.trim(), Some(p.trim().to_string()).filter(|s| !s.is_empty())),
+        Some((h, p)) => (
+            h.trim(),
+            Some(p.trim().to_string()).filter(|s| !s.is_empty()),
+        ),
         None => (trimmed, None),
     };
 
@@ -238,7 +250,9 @@ pub fn parse_step_spec(cfg: &AppConfig, raw: &str) -> std::result::Result<Pipeli
     };
 
     if target_raw.is_empty() {
-        return Err(format!("Missing agent or backend target in step '{trimmed}'."));
+        return Err(format!(
+            "Missing agent or backend target in step '{trimmed}'."
+        ));
     }
 
     let (agent, backend) = if cfg.agents.contains_key(target_raw) {
@@ -246,8 +260,7 @@ pub fn parse_step_spec(cfg: &AppConfig, raw: &str) -> std::result::Result<Pipeli
     } else if let Ok(b) = BackendKind::from_str(target_raw) {
         (None, Some(b))
     } else {
-        let supported_backends: Vec<&str> =
-            BackendKind::all().iter().map(|b| b.as_str()).collect();
+        let supported_backends: Vec<&str> = BackendKind::all().iter().map(|b| b.as_str()).collect();
         let mut msg = format!(
             "Unknown step target '{target_raw}'. Expected a backend ({})",
             supported_backends.join(", ")
@@ -346,10 +359,7 @@ fn expand_template(
     initial_prompt: &str,
     prev_steps: &[PipelineStepResult],
 ) -> String {
-    let prev_result = prev_steps
-        .last()
-        .map(|s| s.result.as_str())
-        .unwrap_or("");
+    let prev_result = prev_steps.last().map(|s| s.result.as_str()).unwrap_or("");
     let prev_name = prev_steps.last().map(|s| s.name.as_str()).unwrap_or("");
     let prev_diff = prev_steps
         .last()
@@ -630,6 +640,7 @@ mod tests {
                 stat: " src/lib.rs | 3 ++-".to_string(),
                 diff: "+fixed".to_string(),
                 truncated: false,
+                includes_uncommitted: false,
                 verify: None,
             }),
         }];
@@ -670,6 +681,7 @@ mod tests {
             stat: " src/a.rs | 6 ++++--".to_string(),
             diff: "+line".to_string(),
             truncated: false,
+            includes_uncommitted: false,
             verify: None,
         };
         let res = PipelineResult {
@@ -715,12 +727,15 @@ mod tests {
         assert!(md.contains("Step 1/2 — scan (deepseek, success, 1.4s)"));
         assert!(md.contains("Step 2/2 — patch (opencode, success, 2.0s)"));
 
-        let run_res = res.into_run_result();
+        let run_res = res.to_run_result();
         assert_eq!(run_res.status, "success");
         assert_eq!(run_res.backend, BackendKind::Opencode);
         assert_eq!(run_res.agent.as_deref(), Some("chain: review-fix"));
         assert_eq!(run_res.execution_time_ms, 3400);
         assert_eq!(run_res.worktree.as_ref().unwrap().worktree_path, "E:/wt-1");
-        assert_eq!(run_res.attempted_backends, vec![BackendKind::Deepseek, BackendKind::Opencode]);
+        assert_eq!(
+            run_res.attempted_backends,
+            vec![BackendKind::Deepseek, BackendKind::Opencode]
+        );
     }
 }

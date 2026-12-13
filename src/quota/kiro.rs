@@ -45,10 +45,15 @@ pub fn parse(text: &str) -> Result<ProviderData, FetchError> {
                 let mut words = line[open + 1..].split_whitespace();
                 used = words.next().and_then(|s| s.parse::<f64>().ok());
                 if words.next() == Some("of") {
-                    limit = words.next().and_then(|s| s.trim_end_matches(')').parse::<f64>().ok());
+                    limit = words
+                        .next()
+                        .and_then(|s| s.trim_end_matches(')').parse::<f64>().ok());
                 }
             }
-            pct = line.rsplit(',').next().and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok());
+            pct = line
+                .rsplit(',')
+                .next()
+                .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok());
         }
     }
     let used_percent = match (used, limit) {
@@ -58,7 +63,11 @@ pub fn parse(text: &str) -> Result<ProviderData, FetchError> {
     .ok_or(FetchError::Format)?
     .clamp(0.0, 100.0);
     Ok(ProviderData {
-        windows: vec![QuotaWindow { label: "monthly".to_string(), used_percent: Some(used_percent), resets_at_unix: reset }],
+        windows: vec![QuotaWindow {
+            label: "monthly".to_string(),
+            used_percent: Some(used_percent),
+            resets_at_unix: reset,
+        }],
         ..Default::default()
     })
 }
@@ -103,7 +112,13 @@ mod tests {
 
     #[test]
     fn falls_back_to_percent_and_rejects_noise() {
-        assert_eq!(parse("Credits used, 85%").unwrap().windows[0].used_percent, Some(85.0));
-        assert_eq!(parse("That path doesn't exist.").unwrap_err(), FetchError::Format);
+        assert_eq!(
+            parse("Credits used, 85%").unwrap().windows[0].used_percent,
+            Some(85.0)
+        );
+        assert_eq!(
+            parse("That path doesn't exist.").unwrap_err(),
+            FetchError::Format
+        );
     }
 }
