@@ -4218,7 +4218,7 @@ impl App {
         let mut files = parse_attached_files(&self.files.value());
         let mut memory_attached = false;
         if let Ok(Some(mem_path)) =
-            memory::export_memory_context(&self.thread, Path::new(&cwd), self.memory_mode)
+            memory::export_memory_context(&self.thread, Path::new(&cwd), None, self.memory_mode)
         {
             let mem_str = mem_path.to_string_lossy().replace('\\', "/");
             if !mem_str.is_empty() && !files.iter().any(|f| f == &mem_str) {

@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::claude_context::ClaudeContext;
 use crate::config::home_dir;
 use crate::sessions::redact_secrets;
 
@@ -51,6 +52,21 @@ impl MemoryMode {
 
     pub fn to_index(self) -> usize {
         Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
+    /// Name used to remember the choice across launches.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn slug(self) -> &'static str {
+        match self {
+            MemoryMode::Off => "off",
+            MemoryMode::Thread => "thread",
+            MemoryMode::ThreadAndProject => "project",
+        }
+    }
+
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.slug() == raw.trim())
     }
 }
 
@@ -329,6 +345,17 @@ pub fn render_memory_markdown(
     project_memory: Option<&str>,
     mode: MemoryMode,
 ) -> Option<String> {
+    render_with_claude(thread, project_memory, None, mode)
+}
+
+/// [`render_memory_markdown`] plus what Claude Code knows about the project, which only
+/// project mode carries.
+pub fn render_with_claude(
+    thread: &FreemuxThread,
+    project_memory: Option<&str>,
+    claude: Option<&ClaudeContext>,
+    mode: MemoryMode,
+) -> Option<String> {
     if mode == MemoryMode::Off {
         return None;
     }
@@ -342,7 +369,13 @@ pub fn render_memory_markdown(
         None
     };
 
-    if thread.base_session.is_none() && thread.turns.is_empty() && proj.is_none() {
+    let claude = claude.filter(|c| mode == MemoryMode::ThreadAndProject && !c.is_empty());
+
+    if thread.base_session.is_none()
+        && thread.turns.is_empty()
+        && proj.is_none()
+        && claude.is_none()
+    {
         return None;
     }
 
@@ -363,6 +396,10 @@ pub fn render_memory_markdown(
         out.push_str("## Project Memory (`.freemux/memory.md`)\n\n");
         out.push_str(&notes);
         out.push_str("\n\n---\n\n");
+    }
+
+    if let Some(claude) = claude {
+        claude.push_markdown(&mut out);
     }
 
     if let Some(base) = &thread.base_session
@@ -518,6 +555,7 @@ pub fn estimate_memory_bytes(thread: &FreemuxThread, cwd: &Path, mode: MemoryMod
 pub fn export_memory_context(
     thread: &FreemuxThread,
     cwd: &Path,
+    claude: Option<&ClaudeContext>,
     mode: MemoryMode,
 ) -> Result<Option<PathBuf>> {
     if mode == MemoryMode::Off {
@@ -529,7 +567,7 @@ pub fn export_memory_context(
         None
     };
 
-    let Some(md) = render_memory_markdown(thread, proj_raw.as_deref(), mode) else {
+    let Some(md) = render_with_claude(thread, proj_raw.as_deref(), claude, mode) else {
         return Ok(None);
     };
 
@@ -664,6 +702,32 @@ mod tests {
             3,
             "{md}"
         );
+    }
+
+    #[test]
+    fn claude_context_is_rendered_in_project_mode_only() {
+        let thread = FreemuxThread::new(None);
+        let claude = ClaudeContext {
+            claude_md: Some("Run cargo test.".to_string()),
+            notes: vec![("MEMORY.md".to_string(), "- [Port](port.md)".to_string())],
+            notes_total: 1,
+        };
+        let project = MemoryMode::ThreadAndProject;
+        let md = render_with_claude(&thread, None, Some(&claude), project).unwrap();
+        assert!(md.contains("## Project Instructions (`CLAUDE.md`)"), "{md}");
+        assert!(md.contains("## Claude Code Memory"), "{md}");
+        assert!(render_with_claude(&thread, None, Some(&claude), MemoryMode::Thread).is_none());
+        let empty = ClaudeContext::default();
+        assert!(render_with_claude(&thread, None, Some(&empty), project).is_none());
+    }
+
+    #[test]
+    fn memory_mode_slugs_round_trip() {
+        for mode in MemoryMode::ALL {
+            assert_eq!(MemoryMode::from_slug(mode.slug()), Some(mode));
+        }
+        assert_eq!(MemoryMode::from_slug("project\n"), Some(MemoryMode::ThreadAndProject));
+        assert_eq!(MemoryMode::from_slug("bogus"), None);
     }
 
     #[test]
