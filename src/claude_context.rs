@@ -142,13 +142,13 @@ impl ClaudeContext {
     pub fn tags(&self) -> Vec<String> {
         let mut tags = Vec::new();
         if self.claude_md.is_some() {
-            tags.push("+CLAUDE".to_string());
+            tags.push("+CLAUDE.md".to_string());
         }
         let taken = self.notes.len();
         if taken > 0 && taken < self.notes_total {
-            tags.push(format!("+mem{taken}/{}", self.notes_total));
+            tags.push(format!("+Claude memory {taken}/{}", self.notes_total));
         } else if taken > 0 {
-            tags.push(format!("+mem{taken}"));
+            tags.push("+Claude memory".to_string());
         }
         tags
     }
@@ -308,7 +308,7 @@ mod tests {
         let names: Vec<&str> = ctx.notes.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["MEMORY.md", "new.md", "old.md"]);
         assert_eq!(ctx.notes_total, 4);
-        assert_eq!(ctx.tags(), ["+mem3/4"]);
+        assert_eq!(ctx.tags(), ["+Claude memory 3/4"]);
 
         let mut md = String::new();
         ctx.push_markdown(&mut md);
@@ -329,7 +329,7 @@ mod tests {
         assert!(md.contains("[REDACTED]") && !md.contains(secret));
         assert!(md.ends_with(&format!("*(cut at {MAX_CLAUDE_MD_CHARS} characters)*")));
         assert!(!ctx.notes[0].1.contains(secret));
-        assert_eq!(ctx.tags(), ["+CLAUDE", "+mem1"]);
+        assert_eq!(ctx.tags(), ["+CLAUDE.md", "+Claude memory"]);
 
         let nothing = Include { claude_md: false, memory: false };
         assert!(collect(home.path(), repo.path(), nothing).is_empty());

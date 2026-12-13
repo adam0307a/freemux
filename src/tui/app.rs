@@ -1417,6 +1417,57 @@ impl App {
         Include::for_run(&backends, self.worktree_enabled)
     }
 
+    /// Project mode leaves Claude's memory out when `claude` is the only backend: it loads it.
+    pub fn claude_reads_own_memory(&self) -> bool {
+        !self.claude_include().memory
+    }
+
+    /// One activity line naming what this run carries besides the prompt.
+    fn attached_summary(
+        &self,
+        claude: &ClaudeContext,
+        file_attached: bool,
+        cwd: &Path,
+    ) -> Option<String> {
+        let project = self.memory_mode == MemoryMode::ThreadAndProject;
+        let mut parts = Vec::new();
+        if file_attached {
+            if project && memory::project_memory_path(cwd).is_file() {
+                parts.push("notes (.freemux/memory.md)".to_string());
+            }
+            if claude.claude_md.is_some() {
+                parts.push("CLAUDE.md".to_string());
+            }
+            match claude.notes.len() {
+                0 => {}
+                1 => parts.push("Claude memory (1 file)".to_string()),
+                n => parts.push(format!("Claude memory ({n} files)")),
+            }
+            if let Some(base) = &self.thread.base_session {
+                parts.push(format!("{} session", base.mode_label));
+            }
+            let turns = self.thread.turns.iter().filter(|t| t.status == "success").count();
+            if turns > 0 {
+                parts.push(format!("{turns} thread turn(s)"));
+            }
+        }
+        let own = (project && self.claude_reads_own_memory()).then(|| {
+            if self.claude_include().claude_md {
+                "claude loads its own memory"
+            } else {
+                "claude loads its own CLAUDE.md and memory"
+            }
+        });
+        match (parts.is_empty(), own) {
+            (true, None) => None,
+            (true, Some(own)) => Some(format!("memory: {own}")),
+            (false, own) => {
+                parts.extend(own.map(str::to_string));
+                Some(format!("memory attached: {}", parts.join(" · ")))
+            }
+        }
+    }
+
     /// What the next run would attach, read from disk now.
     fn read_claude_context(&self) -> ClaudeContext {
         match &self.claude_home {
@@ -4325,6 +4376,7 @@ impl App {
             }
             memory_attached = true;
         }
+        let attached = self.attached_summary(&claude, memory_attached, Path::new(&cwd));
         // Only attach standalone IDE context file when Memory is Off or base_session isn't fused yet.
         let fused_in_memory = memory_attached && self.thread.base_session.is_some();
         if !fused_in_memory && let Some(ctx) = &self.ide_context {
@@ -4411,6 +4463,9 @@ impl App {
                 cancel_tx,
                 format!("▶ chain: {chain_trimmed} ({step_count} steps) · cwd={cwd}"),
             );
+            if let Some(note) = attached {
+                self.push_activity(ActivityKind::Info, note);
+            }
             return;
         }
 
@@ -4486,6 +4541,9 @@ impl App {
             cancel_tx,
             format!("▶ {backend} · {model_label} · cwd={cwd}"),
         );
+        if let Some(note) = attached {
+            self.push_activity(ActivityKind::Info, note);
+        }
     }
 
     fn begin_active_run(
@@ -5032,6 +5090,41 @@ mod tests {
         let mut next = test_app();
         next.restore_memory_mode(path);
         assert_eq!(next.memory_mode, MemoryMode::ThreadAndProject);
+    }
+
+    #[test]
+    fn the_run_log_names_what_was_attached() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join("CLAUDE.md"), "rules").unwrap();
+        let root = claude_context::repo_roots(repo.path()).main;
+        let memory_dir = claude_context::memory_dir(home.path(), &root);
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(memory_dir.join("MEMORY.md"), "- index").unwrap();
+
+        let mut app = test_app();
+        app.claude_home = Some(home.path().to_path_buf());
+        app.cwd = TextInput::new(&repo.path().display().to_string());
+        let pick = |app: &mut App, kind: BackendKind| {
+            app.backend_idx = 1 + BackendKind::all().iter().position(|b| *b == kind).unwrap();
+        };
+        let cwd = repo.path();
+
+        pick(&mut app, BackendKind::Opencode);
+        assert_eq!(app.attached_summary(&ClaudeContext::default(), false, cwd), None);
+        app.memory_mode = MemoryMode::ThreadAndProject;
+        let claude = app.read_claude_context();
+        assert_eq!(
+            app.attached_summary(&claude, true, cwd).unwrap(),
+            "memory attached: CLAUDE.md · Claude memory (1 file)"
+        );
+        pick(&mut app, BackendKind::Claude);
+        let claude = app.read_claude_context();
+        assert_eq!(
+            app.attached_summary(&claude, false, cwd).unwrap(),
+            "memory: claude loads its own CLAUDE.md and memory"
+        );
     }
 
     #[test]

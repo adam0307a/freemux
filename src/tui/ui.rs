@@ -2201,8 +2201,17 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
 
 // ----- Run ------------------------------------------------------------------
 
+/// The form grows with a wide terminal so its values stay readable; 46 columns is the floor.
+fn run_form_width(total: u16) -> u16 {
+    (total / 5 * 2).clamp(46, 72)
+}
+
 fn draw_run(frame: &mut Frame, area: Rect, app: &mut App) {
-    let cols = Layout::horizontal([Constraint::Length(46), Constraint::Min(20)]).split(area);
+    let cols = Layout::horizontal([
+        Constraint::Length(run_form_width(area.width)),
+        Constraint::Min(20),
+    ])
+    .split(area);
     draw_form(frame, cols[0], app);
     let panes = Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(cols[1]);
@@ -2442,48 +2451,59 @@ fn selector_value(app: &App, field: FieldId) -> String {
                 .base_session
                 .as_ref()
                 .map(|b| format!("+{}", b.mode_label));
-            let mem_tag = if mem_bytes > 0 {
-                format!("{} · {}", format_size_kb(mem_bytes), format_approx_tokens(mem_bytes))
-            } else {
-                String::new()
-            };
             match app.memory_mode {
                 crate::memory::MemoryMode::Off => "off".to_string(),
-                crate::memory::MemoryMode::Thread => match (base_tag.as_deref(), n) {
-                    (Some(b), 0) => format!("thread ({b} · {mem_tag})"),
-                    (Some(b), _) => format!("thread ({b} · {n}t · {mem_tag})"),
-                    (None, 0) => "thread (new · cross-CLI)".to_string(),
-                    (None, _) if mem_tag.is_empty() => format!("thread ({n}t · cross-CLI)"),
-                    (None, _) => format!("thread ({n}t · {mem_tag})"),
-                },
+                crate::memory::MemoryMode::Thread => {
+                    memory_label("thread", Vec::new(), base_tag, n, mem_bytes)
+                }
                 crate::memory::MemoryMode::ThreadAndProject => {
                     let claude = app.claude_context_preview();
                     let mut sources = Vec::new();
                     if crate::memory::project_memory_path(std::path::Path::new(&app.run_cwd()))
                         .is_file()
                     {
-                        sources.push("+md".to_string());
+                        sources.push("+notes".to_string());
                     }
                     sources.extend(claude.tags());
+                    if app.claude_reads_own_memory() {
+                        sources.push("claude reads its own".to_string());
+                    }
                     if sources.is_empty() {
                         sources.push("no notes".to_string());
                     }
-                    // Sources first: the row is narrow and its end is what gets cut off.
-                    let mut label = format!("proj {}", sources.join(" "));
                     let total = mem_bytes + claude.len_bytes();
-                    if total > 0 {
-                        label.push_str(&format!(" · {}", format_size_kb(total)));
-                    }
-                    label.push_str(&format!(" · {n}t"));
-                    if let Some(b) = base_tag {
-                        label.push_str(&format!(" · {b}"));
-                    }
-                    label
+                    memory_label("proj", sources, base_tag, n, total)
                 }
             }
         }
         _ => String::new(),
     }
+}
+
+/// Both memory modes read the same way: mode, what goes along, size. Project mode only adds
+/// sources at the front, where a narrow row still shows them.
+fn memory_label(
+    mode: &str,
+    sources: Vec<String>,
+    base: Option<String>,
+    turns: usize,
+    bytes: u64,
+) -> String {
+    let mut parts = Vec::new();
+    if !sources.is_empty() {
+        parts.push(sources.join(" "));
+    }
+    parts.extend(base);
+    if turns > 0 {
+        parts.push(format!("{turns}t"));
+    }
+    if bytes > 0 {
+        parts.push(format_size_kb(bytes));
+    }
+    if parts.is_empty() {
+        parts.push("new · cross-CLI".to_string());
+    }
+    format!("{mode} {}", parts.join(" · "))
 }
 
 /// What the effective permission lets the selected backend do.
@@ -3450,6 +3470,30 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn run_form_widens_on_a_wide_terminal() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        let value = "E:/a/folder/whose/name/is/long/enough/END";
+        app.cwd = TextInput::new(value);
+        assert!(render(&mut app, 160, 45).contains(value));
+        assert!(!render(&mut app, 80, 45).contains(value), "narrow stays narrow");
+    }
+
+    #[test]
+    fn both_memory_modes_read_the_same_and_project_only_adds_sources() {
+        let base = Some("+Chat only".to_string());
+        assert_eq!(
+            memory_label("thread", Vec::new(), base.clone(), 0, 37_478),
+            "thread +Chat only · 36.6 KB"
+        );
+        assert_eq!(
+            memory_label("proj", vec!["+Claude memory".to_string()], base, 0, 38_298),
+            "proj +Claude memory · +Chat only · 37.4 KB"
+        );
+        assert_eq!(memory_label("thread", Vec::new(), None, 0, 0), "thread new · cross-CLI");
     }
 
     fn question_app() -> App {
