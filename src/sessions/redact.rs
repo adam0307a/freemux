@@ -17,6 +17,7 @@ pub fn redact_secrets(input: &str) -> String {
     find_labeled_secrets(input, &mut spans);
     find_private_keys(input, &mut spans);
     find_url_passwords(input, &mut spans);
+    find_url_secrets(input, &mut spans);
     spans.sort_unstable_by_key(|span: &Range<usize>| span.start);
 
     let mut out = String::with_capacity(input.len());
@@ -360,39 +361,144 @@ fn find_jwts(input: &str, spans: &mut Vec<Range<usize>>) {
     }
 }
 
+fn line_has_auth_header_prefix(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or(before);
+    line.to_ascii_lowercase().contains("authorization")
+}
+
 fn find_bearer_tokens(input: &str, spans: &mut Vec<Range<usize>>) {
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i + 7 < bytes.len() {
-        if bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+    while i + 6 < bytes.len() {
+        let (scheme_len, min_len) = if i + 7 < bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
             && starts_a_word(&bytes[..i])
             && matches!(bytes[i + 6], b' ' | b'\t')
         {
-            let mut tok_start = i + 6;
-            while matches!(bytes.get(tok_start), Some(b' ' | b'\t')) {
-                tok_start += 1;
-            }
-            let tok_len = bytes[tok_start..]
-                .iter()
-                .take_while(|&&b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
-                })
-                .count();
-            let tok_end = tok_start + tok_len;
-            if tok_len >= 20 {
-                let tok = &input[tok_start..tok_end];
-                if !is_placeholder(tok)
-                    && !tok.eq_ignore_ascii_case(MARKER)
-                    && !tok.starts_with('<')
-                    && !tok.starts_with('$')
-                {
-                    spans.push(tok_start..tok_end);
-                }
-            }
-            i = tok_end.max(i + 6);
+            (6, 20)
+        } else if bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+            && starts_a_word(&bytes[..i])
+            && matches!(bytes[i + 5], b' ' | b'\t')
+            && line_has_auth_header_prefix(&input[..i])
+        {
+            (5, 12)
         } else {
             i += 1;
+            continue;
+        };
+
+        let mut tok_start = i + scheme_len;
+        while matches!(bytes.get(tok_start), Some(b' ' | b'\t')) {
+            tok_start += 1;
+        }
+        let tok_len = bytes[tok_start..]
+            .iter()
+            .take_while(|&&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+            })
+            .count();
+        let tok_end = tok_start + tok_len;
+        if tok_len >= min_len {
+            let tok = &input[tok_start..tok_end];
+            if !is_placeholder(tok)
+                && !tok.eq_ignore_ascii_case(MARKER)
+                && !tok.starts_with('<')
+                && !tok.starts_with('$')
+            {
+                spans.push(tok_start..tok_end);
+            }
+        }
+        i = tok_end.max(i + scheme_len);
+    }
+}
+
+fn find_url_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
+    const WEBHOOK_PREFIXES: &[&str] = &[
+        "hooks.slack.com/services/",
+        "discord.com/api/webhooks/",
+        "discordapp.com/api/webhooks/",
+        "hooks.zapier.com/hooks/catch/",
+    ];
+
+    for (idx, _) in input.match_indices("://") {
+        if !input[..idx].to_ascii_lowercase().ends_with("https") {
+            continue;
+        }
+        let rest = &input[idx + 3..];
+        let Some(prefix) = WEBHOOK_PREFIXES
+            .iter()
+            .find(|p| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p))
+        else {
+            continue;
+        };
+        let tail_start = idx + 3 + prefix.len();
+        let tail_len = input[tail_start..]
+            .find(|c: char| c.is_whitespace() || "\"'<>()[]{}\\?#,".contains(c))
+            .unwrap_or(input.len() - tail_start);
+        if tail_len >= 8 {
+            let tail = &input[tail_start..tail_start + tail_len];
+            if !is_placeholder(tail) && !tail.eq_ignore_ascii_case(MARKER) {
+                spans.push(tail_start..tail_start + tail_len);
+            }
+        }
+    }
+
+    let bytes = input.as_bytes();
+    for (idx, b) in bytes.iter().copied().enumerate() {
+        if b != b'?' && b != b'&' {
+            continue;
+        }
+        let token_start = bytes[..idx]
+            .iter()
+            .rposition(|&c| {
+                c.is_ascii_whitespace()
+                    || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'(' | b'[' | b'{')
+            })
+            .map_or(0, |pos| pos + 1);
+        let before = &input[token_start..idx];
+        let in_url = before.contains("://") || (b == b'?' && before.starts_with('/'));
+        if !in_url {
+            continue;
+        }
+        let param_start = idx + 1;
+        let Some(eq_rel) = input[param_start..]
+            .find(|c: char| c == '=' || c.is_whitespace() || "&?#\"'<>()[]{}\\".contains(c))
+        else {
+            continue;
+        };
+        let eq_idx = param_start + eq_rel;
+        if bytes.get(eq_idx) != Some(&b'=') || eq_idx == param_start {
+            continue;
+        }
+        let param = input[param_start..eq_idx].to_ascii_lowercase();
+        let min_len = match param.as_str() {
+            "key" | "sig" | "signature" => 8,
+            "token"
+            | "access_token"
+            | "auth_token"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "x-amz-signature"
+            | "x-amz-security-token"
+            | "x-amz-credential" => 6,
+            _ => continue,
+        };
+        let val_start = eq_idx + 1;
+        let val_len = input[val_start..]
+            .find(|c: char| c.is_whitespace() || "&#\"'<>()[]{}\\".contains(c))
+            .unwrap_or(input.len() - val_start);
+        if val_len < min_len {
+            continue;
+        }
+        let val = &input[val_start..val_start + val_len];
+        if !is_non_secret_value(val) {
+            spans.push(val_start..val_start + val_len);
         }
     }
 }
@@ -406,6 +512,7 @@ fn is_sensitive_key(raw_key: &str) -> bool {
         "password",
         "passwd",
         "passphrase",
+        "pwd",
         "db_pass",
         "secret",
         "secret_key",
@@ -436,7 +543,10 @@ fn is_sensitive_key(raw_key: &str) -> bool {
     if trimmed.is_empty() || trimmed.ends_with("_url") {
         return false;
     }
-    if trimmed.starts_with("aws_secret") {
+    if trimmed.starts_with("aws_secret")
+        || trimmed.ends_with("password")
+        || trimmed.ends_with("_token")
+    {
         return true;
     }
     if SUFFIX_KEYS
@@ -449,7 +559,7 @@ fn is_sensitive_key(raw_key: &str) -> bool {
         && raw_key
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    is_all_caps && (trimmed == "token" || trimmed.ends_with("_token"))
+    is_all_caps && trimmed == "token"
 }
 
 fn is_code_decl_keyword(word: &str) -> bool {
@@ -522,6 +632,24 @@ fn is_url_userinfo(before_key: &[u8]) -> bool {
     before_key[line_start..].ends_with(b"://")
 }
 
+fn is_url_query_param(before_key: &[u8]) -> bool {
+    let Some((&sep, prefix)) = before_key.split_last() else {
+        return false;
+    };
+    if sep != b'?' && sep != b'&' {
+        return false;
+    }
+    let token_start = prefix
+        .iter()
+        .rposition(|&c| {
+            c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'(' | b'[' | b'{')
+        })
+        .map_or(0, |pos| pos + 1);
+    let token_before = &prefix[token_start..];
+    token_before.windows(3).any(|w| w == b"://")
+        || (sep == b'?' && token_before.first() == Some(&b'/'))
+}
+
 fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -586,6 +714,7 @@ fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
             }
         } else if !starts_a_word(&bytes[..key_start])
             || (sep == b':' && is_url_userinfo(&bytes[..key_start]))
+            || (sep == b'=' && is_url_query_param(&bytes[..key_start]))
         {
             i += 1;
             continue;
@@ -711,10 +840,11 @@ fn find_labeled_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
             || val.contains("::")
             || val.contains(['(', ')', '{', '}', '[', ']', '<', '>'])
             || (sep == b':'
-                && val.len() < 24
+                && val.contains('.')
+                && val.len() < 32
                 && val
                     .bytes()
-                    .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'.')));
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')));
         if !looks_like_code_or_url && !is_non_secret_value(val) {
             spans.push(val_start..pos);
         }
@@ -1172,6 +1302,40 @@ mod tests {
             redact_secrets(r#"\"api_key\":\"secret_json_escaped_99\""#),
             r#"\"api_key\":\"[REDACTED]\""#
         );
+    }
+
+    #[test]
+    fn redacts_basic_auth_yaml_lowercase_pwd_and_url_secrets() {
+        assert_eq!(
+            redact_secrets("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("Basic configuration_guide"),
+            "Basic configuration_guide"
+        );
+        assert_eq!(
+            redact_secrets(
+                "PGPASSWORD=supersecret\nMYSQL_PWD=dbpass123\ngithub_token: ghtok_12345678\npassword: mysecretpass"
+            ),
+            "PGPASSWORD=[REDACTED]\nMYSQL_PWD=[REDACTED]\ngithub_token: [REDACTED]\npassword: [REDACTED]"
+        );
+
+        let query_in = "https://api.example.com/v1/items?api_key=abc123456789&page=2 https://s3.example.com/obj?X-Amz-Signature=deadbeef12345678&ok=1 https://example.com/?key=id";
+        let query_out = redact_secrets(query_in);
+        assert_eq!(
+            query_out,
+            "https://api.example.com/v1/items?api_key=[REDACTED]&page=2 https://s3.example.com/obj?X-Amz-Signature=[REDACTED]&ok=1 https://example.com/?key=id"
+        );
+        assert_eq!(redact_secrets(&query_out), query_out);
+
+        let webhook_in = "WEBHOOK_URL=https://hooks.slack.com/services/T00000/B00000/XXXXXXXXXXXX https://discord.com/api/webhooks/123456789/abcdef123456789";
+        let webhook_out = redact_secrets(webhook_in);
+        assert_eq!(
+            webhook_out,
+            "WEBHOOK_URL=https://hooks.slack.com/services/[REDACTED] https://discord.com/api/webhooks/[REDACTED]"
+        );
+        assert_eq!(redact_secrets(&webhook_out), webhook_out);
     }
 
     #[test]

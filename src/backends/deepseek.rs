@@ -552,7 +552,12 @@ fn split_provider_and_model(
 }
 
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
     format!("\"{escaped}\"")
 }
 
@@ -767,6 +772,14 @@ mod tests {
         assert_eq!(
             detect_active_model_from_patches(Some(desktop), Some("[]")).as_deref(),
             Some("nvidia/nemotron-3.5-super-vl:free")
+        );
+    }
+
+    #[test]
+    fn yaml_quote_escapes_control_chars_and_quotes() {
+        assert_eq!(
+            yaml_quote("model\\a\"b\n  injected: true\r\t!"),
+            "\"model\\\\a\\\"b\\n  injected: true\\r\\t!\""
         );
     }
 }

@@ -8,11 +8,16 @@ use super::{Balance, FetchError, ProviderData, creds, http};
 
 pub const SOURCE: &str = "profile/balance";
 
+const DEFAULT_BASE_URL: &str = "https://api.kilo.ai";
+
+fn resolve_base_url(raw: Option<String>) -> String {
+    raw.map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.len() > 8 && s[..8].eq_ignore_ascii_case("https://"))
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}
+
 fn base_url() -> String {
-    creds::real_env("KILO_API_URL")
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://api.kilo.ai".to_string())
+    resolve_base_url(creds::real_env("KILO_API_URL"))
 }
 
 pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
@@ -58,5 +63,19 @@ mod tests {
             })
         );
         assert_eq!(parse(&json!({}), 0).unwrap_err(), FetchError::Format);
+    }
+
+    #[test]
+    fn base_url_requires_https() {
+        assert_eq!(resolve_base_url(None), DEFAULT_BASE_URL);
+        assert_eq!(
+            resolve_base_url(Some("http://evil.local".into())),
+            DEFAULT_BASE_URL
+        );
+        assert_eq!(resolve_base_url(Some("https://".into())), DEFAULT_BASE_URL);
+        assert_eq!(
+            resolve_base_url(Some("  https://custom.kilo.ai/ ".into())),
+            "https://custom.kilo.ai"
+        );
     }
 }

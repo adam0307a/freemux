@@ -198,9 +198,20 @@ pub fn gh_auth_token() -> Option<String> {
     run_with_timeout(child, Duration::from_secs(5))
 }
 
-/// Collect stdout of a successful child; kill it and return `None` when it overruns `limit`.
+/// Collect stdout of a successful child while draining concurrently to avoid pipe deadlocks;
+/// kill it and return `None` when it overruns `limit`.
 fn run_with_timeout(mut child: std::process::Child, limit: Duration) -> Option<String> {
     use std::io::Read;
+    const MAX_HELPER_STDOUT: u64 = 256 * 1024;
+
+    let reader = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(MAX_HELPER_STDOUT).read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -209,16 +220,18 @@ fn run_with_timeout(mut child: std::process::Child, limit: Duration) -> Option<S
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = reader {
+                    let _ = handle.join();
+                }
                 return None;
             }
         }
     };
+    let bytes = reader.and_then(|handle| handle.join().ok())?;
     if !status.success() {
         return None;
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    Some(out)
+    String::from_utf8(bytes).ok()
 }
 
 pub fn deepseek_key(env: impl Fn(&str) -> Option<String>) -> Result<String, FetchError> {
@@ -392,5 +405,34 @@ mod tests {
     fn deepseek_key_from_env() {
         assert_eq!(deepseek_key(|_| Some("sk-1".into())).unwrap(), "sk-1");
         assert_eq!(deepseek_key(|_| None).unwrap_err(), FetchError::NotLoggedIn);
+    }
+
+    #[test]
+    fn run_with_timeout_collects_stdout_and_drains_large_pipes() {
+        let child = Command::new("git")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = run_with_timeout(child, Duration::from_secs(5)).unwrap();
+        assert!(out.to_ascii_lowercase().contains("git version"), "{out}");
+
+        #[cfg(unix)]
+        {
+            let big = Command::new("sh")
+                .args([
+                    "-c",
+                    "dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\\0' 'a'",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let big_out = run_with_timeout(big, Duration::from_secs(5)).unwrap();
+            assert_eq!(big_out.len(), 100 * 1024);
+        }
     }
 }

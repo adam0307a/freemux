@@ -33,6 +33,10 @@ All notable changes to this project will be documented in this file.
 - Made SHA256 checksum verification fail-closed in `scripts/install.ps1` (removed warning-only `catch` swallow) and `scripts/install.sh`.
 - Added Unix process-group termination (`process_group(0)` + `kill -KILL -<pgid>`) in `src/process.rs` and `src/backends/opencode_bridge.rs`.
 - Resolved all default, `--no-default-features`, and cross-platform Clippy warnings.
+- Track worktree baseline commit SHAs (`WorktreeHandle.base_commit` and `<git_dir>/freemux-base-commit`) so `collect_worktree_diff` and `apply_worktree_changes` capture worker commits alongside uncommitted changes.
+- Rewrote `expand_template` in `src/pipeline.rs` as a single-pass scanner and delimited untrusted pipeline step and verify outputs (`<untrusted_step_output>`, `<untrusted_verify_output>`).
+- Added private `0o700`/`0o600` temp file helpers (`private_temp_dir`, `write_private_file`, `write_file_atomic`) used across `setup.rs`, `devin.rs` (with RAII `TempFileGuard`), `deepseek.rs`, `opencode.rs`, `memory.rs`, `sessions.rs`, `worktree.rs`, and TUI clipboard PNGs.
+- Expanded `redact_secrets` (`Authorization: Basic`, `PGPASSWORD`/`MYSQL_PWD`/lowercase `*_token`, YAML lowercase values, query-string secret parameters, Slack/Discord/Zapier webhook URLs), required HTTPS on `KILO_API_URL`, eliminated the `run_with_timeout` 64 KB stdout pipe deadlock, and escaped `\n`/`\r`/`\t` in `deepseek::yaml_quote`.
 
 ## [0.4.4] - 2026-12-13
 
