@@ -49,6 +49,17 @@ pub struct ProcessOutput {
 /// Spawn a process with `stdin = null`, bounded concurrent stdout/stderr readers,
 /// and deterministic timeout, cancellation and process-tree termination.
 pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
+    if spec.command.resolution_kind == crate::resolver::ResolutionKind::WindowsCmdFallback {
+        for arg in spec.command.prefix_args.iter().chain(spec.args.iter()) {
+            if arg.contains(['\r', '\n', '\0']) {
+                anyhow::bail!(
+                    "Windows .cmd fallback shim '{}' cannot safely accept multi-line arguments; install the CLI's native binary or standard npm Node shim instead.",
+                    spec.command.program.display()
+                );
+            }
+        }
+    }
+
     let start = Instant::now();
     let mut cmd = Command::new(&spec.command.program);
     cmd.args(&spec.command.prefix_args)
@@ -350,5 +361,56 @@ mod tests {
             .unwrap()
             .success();
         assert!(!alive, "grandchild process {child_pid} survived timeout");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_fallback_prevents_shell_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_path = dir.path().join("echo_shim.cmd");
+        std::fs::write(&cmd_path, "@echo off\r\necho safe-out\r\n").unwrap();
+        let canary = dir.path().join("pwned.txt");
+
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: cmd_path.clone(),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::WindowsCmdFallback,
+            },
+            args: vec![format!("& echo PWNED > {}", canary.display())],
+            cwd: dir.path().to_path_buf(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("safe-out"));
+        assert!(
+            !canary.exists(),
+            "shell metacharacters executed command via .cmd fallback!"
+        );
+
+        let multiline_err = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: cmd_path,
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::WindowsCmdFallback,
+            },
+            args: vec!["line1\n& echo PWNED".to_string()],
+            cwd: dir.path().to_path_buf(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(multiline_err.to_string().contains("multi-line"));
     }
 }

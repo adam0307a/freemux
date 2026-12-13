@@ -221,6 +221,11 @@ impl FreemuxThread {
     }
 
     fn append_turn_to_dir(&mut self, dir: &Path, turn: &ThreadTurn) -> Result<PathBuf> {
+        anyhow::ensure!(
+            is_valid_thread_id(&self.id),
+            "Invalid thread id '{}'",
+            self.id
+        );
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
         let path = dir.join(format!("{}.jsonl", self.id));
@@ -257,11 +262,12 @@ impl FreemuxThread {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read freemux thread {}", path.display()))?;
-        let mut id = path
+        let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("mux_thread")
-            .to_string();
+            .filter(|s| is_valid_thread_id(s))
+            .unwrap_or("mux_thread");
+        let mut id = stem.to_string();
         let mut cwd = None;
         let mut title = String::new();
         let mut created_unix = 0u64;
@@ -283,7 +289,7 @@ impl FreemuxThread {
                     title: h_title,
                     created_unix: h_ts,
                 } => {
-                    id = h_id;
+                    id = sanitize_thread_id(&h_id, stem);
                     cwd = h_cwd;
                     title = h_title;
                     created_unix = h_ts;
@@ -542,13 +548,41 @@ pub fn estimate_memory_bytes(thread: &FreemuxThread, cwd: &Path, mode: MemoryMod
         }
     };
     let proj_bytes: u64 = if mode == MemoryMode::ThreadAndProject {
-        fs::metadata(project_memory_path(cwd))
+        resolve_project_memory_safe(cwd)
+            .and_then(|p| fs::metadata(p).ok())
             .map(|m| m.len().min(MAX_PROJECT_MEMORY_CHARS as u64))
             .unwrap_or(0)
     } else {
         0
     };
     base_bytes + thread_bytes + proj_bytes
+}
+
+/// Safe identifier check for persisted thread IDs (`[A-Za-z0-9_-]`, 1..=128 chars).
+pub fn is_valid_thread_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn sanitize_thread_id(raw: &str, fallback_stem: &str) -> String {
+    if is_valid_thread_id(raw) {
+        return raw.to_string();
+    }
+    if is_valid_thread_id(fallback_stem) {
+        return fallback_stem.to_string();
+    }
+    format!("mux_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Resolve `.freemux/memory.md` only if it stays inside `cwd` after symlink resolution.
+fn resolve_project_memory_safe(cwd: &Path) -> Option<PathBuf> {
+    let mem = project_memory_path(cwd);
+    let canon_root = crate::config::strip_verbatim_prefix(fs::canonicalize(cwd).ok()?);
+    let canon_mem = crate::config::strip_verbatim_prefix(fs::canonicalize(&mem).ok()?);
+    canon_mem.starts_with(&canon_root).then_some(canon_mem)
 }
 
 pub fn export_memory_context(
@@ -560,8 +594,13 @@ pub fn export_memory_context(
     if mode == MemoryMode::Off {
         return Ok(None);
     }
+    anyhow::ensure!(
+        is_valid_thread_id(&thread.id),
+        "Invalid thread id '{}'",
+        thread.id
+    );
     let proj_raw = if mode == MemoryMode::ThreadAndProject {
-        fs::read_to_string(project_memory_path(cwd)).ok()
+        resolve_project_memory_safe(cwd).and_then(|p| fs::read_to_string(p).ok())
     } else {
         None
     };
@@ -966,5 +1005,67 @@ mod tests {
             "error",
             "HTTP 429 Too Many Requests"
         ));
+    }
+
+    #[test]
+    fn thread_id_rejects_path_traversal_on_load_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let malicious_path = dir.path().join("safe_stem.jsonl");
+        fs::write(
+            &malicious_path,
+            r#"{"type":"thread","id":"../../etc/cron.d/pwn","cwd":null,"title":"x","created_unix":1}
+{"type":"turn","ts_unix":2,"backend":"opencode","model":null,"status":"success","prompt":"hi","result":"ok"}
+"#,
+        )
+        .unwrap();
+
+        let loaded = FreemuxThread::load_from_file(&malicious_path).unwrap();
+        assert_eq!(loaded.id, "safe_stem");
+        assert!(is_valid_thread_id(&loaded.id));
+
+        let mut bad_thread = FreemuxThread::new(None);
+        bad_thread.id = "../escape".to_string();
+        let turn = ThreadTurn {
+            ts_unix: 1,
+            backend: "opencode".to_string(),
+            model: None,
+            status: "success".to_string(),
+            prompt: "hi".to_string(),
+            result: "ok".to_string(),
+        };
+        assert!(bad_thread.append_turn_to_dir(dir.path(), &turn).is_err());
+        bad_thread.turns.push(turn);
+        assert!(export_memory_context(&bad_thread, dir.path(), None, MemoryMode::Thread).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_memory_ignores_symlinks_escaping_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(repo.join(".freemux")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.md");
+        fs::write(&secret, "TOP_SECRET_MEMORY").unwrap();
+        std::os::unix::fs::symlink(&secret, repo.join(".freemux").join("memory.md")).unwrap();
+
+        assert!(resolve_project_memory_safe(&repo).is_none());
+
+        let mut thread = FreemuxThread::new(None);
+        thread.turns.push(ThreadTurn {
+            ts_unix: 1,
+            backend: "opencode".to_string(),
+            model: None,
+            status: "success".to_string(),
+            prompt: "hi".to_string(),
+            result: "ok".to_string(),
+        });
+        let exported = export_memory_context(&thread, &repo, None, MemoryMode::ThreadAndProject)
+            .unwrap()
+            .expect("thread memory exported");
+        let body = fs::read_to_string(&exported).unwrap();
+        let _ = fs::remove_file(&exported);
+        assert!(!body.contains("TOP_SECRET_MEMORY"));
     }
 }

@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file.
 - Streamlined `README.md` with a 10-backend capability matrix and linked reference/remote guides under `docs/`.
 
 ### Fixed
+- Confined `.freemux/memory.md` loading via `canonicalize()`, validated persisted `[MUX]` `thread.id` values against path traversal (`[A-Za-z0-9_-]`), and hardened Windows `.cmd` fallback shims (`WindowsCmdFallback`) to run directly without `cmd.exe /C` (with multi-line arg rejection).
 - Eliminated the remaining 4 non-test `.unwrap()` calls in `src/sessions.rs` (zero non-test `.unwrap()` calls across `src/`), and expanded unit test coverage in `src/parallel.rs`, `src/pipeline.rs`, and `src/worktree.rs`.
 - Made SHA256 checksum verification fail-closed in `scripts/install.ps1` (removed warning-only `catch` swallow) and `scripts/install.sh`.
 - Added Unix process-group termination (`process_group(0)` + `kill -KILL -<pgid>`) in `src/process.rs` and `src/backends/opencode_bridge.rs`.

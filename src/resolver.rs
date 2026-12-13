@@ -61,11 +61,8 @@ fn resolve_in_dir(name: &str, dir: &Path, all_dirs: &[PathBuf]) -> Option<Resolv
             ));
         }
         return Some(ResolvedCommand {
-            program: PathBuf::from("cmd.exe"),
-            prefix_args: vec![
-                "/C".to_string(),
-                cmd_candidate.to_string_lossy().into_owned(),
-            ],
+            program: cmd_candidate,
+            prefix_args: Vec::new(),
             resolution_kind: ResolutionKind::WindowsCmdFallback,
         });
     }
@@ -162,8 +159,8 @@ pub fn parse_windows_cmd_shim(
     }
 
     ResolvedCommand {
-        program: PathBuf::from("cmd.exe"),
-        prefix_args: vec!["/C".to_string(), cmd_path.to_string_lossy().into_owned()],
+        program: cmd_path.to_path_buf(),
+        prefix_args: Vec::new(),
         resolution_kind: ResolutionKind::WindowsCmdFallback,
     }
 }
@@ -407,7 +404,7 @@ exit /b %errorlevel%
         let resolved = parse_windows_cmd_shim(shim, cmd_dir, &cmd_path, |_| false, || None);
 
         assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdFallback);
-        assert_eq!(resolved.program, PathBuf::from("cmd.exe"));
-        assert_eq!(resolved.prefix_args[0], "/C");
+        assert_eq!(resolved.program, cmd_path);
+        assert!(resolved.prefix_args.is_empty());
     }
 }

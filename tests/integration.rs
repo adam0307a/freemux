@@ -471,7 +471,10 @@ fn cli_run_worktree_with_dirty_baseline_and_verify() {
         "#!/bin/sh\nprintf 'worker-line\\n' >> base.txt\nprintf 'created-by-worker\\n' > worker.txt\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"wt-sess-1\",\"part\":{\"text\":\"worker-done\"}}'\n",
     );
 
-    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+    let cfg = write_config(
+        tmp.path(),
+        "[defaults]\nwrite_tests = false\n\n[quota]\nenabled = false\n",
+    );
 
     let out = Command::new(freemux_bin())
         .args(["run", "--config"])
@@ -626,7 +629,7 @@ fn cli_chain_and_parallel_execute_mock_backends_end_to_end() {
     let chain_out = Command::new(freemux_bin())
         .args(["chain", "--config"])
         .arg(&cfg)
-        .args(["--steps", "deepseek->opencode", "--cwd"])
+        .args(["-s", "deepseek", "-s", "opencode=finish {{prev}}", "--cwd"])
         .arg(&work_dir)
         .args(["--json", "audit"])
         .env("FREEMUX_NO_QUOTA", "1")
