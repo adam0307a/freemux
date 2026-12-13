@@ -12,7 +12,7 @@ on:
         default: "v0.1.0"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -67,11 +67,18 @@ jobs:
       - name: Determine release version tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -110,26 +117,32 @@ jobs:
       - name: Package release archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+          RUST_TARGET: ${{ matrix.target }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $stem = "freemux-$tag-${{ matrix.asset_target }}"
+          $stem = "freemux-$($env:RELEASE_TAG)-$($env:ASSET_TARGET)"
           $stage = Join-Path $PWD "dist/$stem"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/freemux.exe" "$stage/freemux.exe"
-          Copy-Item "target/${{ matrix.target }}/release/fmx.exe" "$stage/fmx.exe"
+          Copy-Item "target/$($env:RUST_TARGET)/release/freemux.exe" "$stage/freemux.exe"
+          Copy-Item "target/$($env:RUST_TARGET)/release/fmx.exe" "$stage/fmx.exe"
           Copy-Item "README.md", "LICENSE", "agents.example.toml" $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$stem.zip" -Force
 
       - name: Package release archive (macOS / Linux)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+          RUST_TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          STEM="freemux-${TAG}-${{ matrix.asset_target }}"
+          STEM="freemux-${RELEASE_TAG}-${ASSET_TARGET}"
           STAGE="dist/${STEM}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/freemux" "${STAGE}/freemux"
-          cp "target/${{ matrix.target }}/release/fmx" "${STAGE}/fmx"
+          cp "target/${RUST_TARGET}/release/freemux" "${STAGE}/freemux"
+          cp "target/${RUST_TARGET}/release/fmx" "${STAGE}/fmx"
           chmod +x "${STAGE}/freemux" "${STAGE}/fmx"
           cp README.md LICENSE agents.example.toml "${STAGE}/"
           tar -C dist -czf "dist/${STEM}.tar.gz" "${STEM}"
@@ -147,6 +160,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -162,11 +177,18 @@ jobs:
 
       - name: Determine release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
