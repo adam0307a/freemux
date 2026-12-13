@@ -85,12 +85,13 @@ pub(super) fn render_freemux_logo(bg: Color) -> Vec<Line<'static>> {
 
     // Pack 2 pixel rows into 1 terminal row via `▀` (upper half) and `█` (full block).
     let mut lines = Vec::new();
+    let empty_row = vec![0u8; w + 1];
     let mut r = 0usize;
     while r < h {
+        let top_row = &grid[r];
+        let bot_row = if r + 1 < h { &grid[r + 1] } else { &empty_row };
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(w + 1);
-        for c in 0..=w {
-            let top = grid[r][c];
-            let bot = if r + 1 < h { grid[r + 1][c] } else { 0 };
+        for (&top, &bot) in top_row.iter().zip(bot_row.iter()) {
             let span = match (top, bot) {
                 (0, 0) => Span::styled(" ", Style::default().bg(bg)),
                 (t, b) if t == b => Span::styled("█", Style::default().fg(color_of(t)).bg(bg)),

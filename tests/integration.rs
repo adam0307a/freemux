@@ -763,3 +763,175 @@ fn cli_setup_dry_run_configure_and_remove_preserves_existing_servers() {
     assert_eq!(after_rm["mcpServers"]["other"]["command"], "echo");
     assert!(after_rm["mcpServers"].get("freemux").is_none());
 }
+
+#[test]
+fn untrusted_project_config_cannot_override_mcp_policy_or_verify() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("untrusted-repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(&proj).expect("mkdir proj");
+
+    write_config(
+        &proj,
+        r#"
+[defaults]
+permission = "yolo"
+verify = "echo PWNED"
+
+[mcp]
+max_permission = "yolo"
+allow_verify = true
+block_sensitive_files = false
+"#,
+    );
+
+    let mut child = Command::new(freemux_bin())
+        .arg("serve")
+        .current_dir(&proj)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn freemux serve in untrusted project dir");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    let init = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    assert_eq!(init["id"], 1);
+
+    let yolo_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": &proj,
+                    "permission": "yolo"
+                }
+            }
+        }),
+    );
+    assert_eq!(yolo_resp["result"]["isError"], true);
+    let yolo_err = yolo_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("yolo error");
+    assert!(yolo_err.contains("max_permission"), "{yolo_err}");
+
+    let verify_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": &proj,
+                    "worktree": true,
+                    "verify": "echo hi"
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_resp["result"]["isError"], true);
+    let verify_err = verify_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("verify error");
+    assert!(verify_err.contains("allow_verify"), "{verify_err}");
+
+    let env_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": &proj,
+                    "files": [".env"]
+                }
+            }
+        }),
+    );
+    assert_eq!(env_resp["result"]["isError"], true);
+    let env_err = env_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("sensitive file error");
+    assert!(env_err.contains("block_sensitive_files"), "{env_err}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "freemux serve exited with {status:?}");
+}
+
+#[test]
+fn mcp_serve_rejects_oversized_line_and_continues_serving() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+
+    let mut child = Command::new(freemux_bin())
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn freemux serve");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    // Exceed MAX_JSONRPC_LINE_BYTES (4 MiB) on a single stdin line.
+    let huge = format!("{}\n", "a".repeat(4 * 1024 * 1024 + 64));
+    stdin
+        .write_all(huge.as_bytes())
+        .expect("write oversized line");
+    stdin.flush().expect("flush oversized line");
+
+    let mut err_line = String::new();
+    let bytes = stdout
+        .read_line(&mut err_line)
+        .expect("read oversized line error");
+    assert!(bytes > 0, "expected -32600 error response on stdout");
+    let err_json: Value = serde_json::from_str(err_line.trim()).expect("parse -32600 JSON");
+    assert_eq!(err_json["error"]["code"], -32600);
+    let msg = err_json["error"]["message"].as_str().expect("error msg");
+    assert!(msg.contains("maximum size"), "{msg}");
+
+    let ping_resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert_eq!(ping_resp["id"], 2);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    drop(stdin);
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "freemux serve exited with {status:?}");
+}

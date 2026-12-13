@@ -319,6 +319,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn is_unix_pid_alive_non_zombie(pid: u32) -> bool {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(rparen) = stat.rfind(')')
+        {
+            let rest = stat[rparen + 1..].trim_start();
+            if rest.starts_with(['Z', 'X']) {
+                return false;
+            }
+        }
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let state = String::from_utf8_lossy(&out.stdout);
+            let trimmed = state.trim();
+            if trimmed.is_empty() || trimmed.starts_with(['Z', 'X']) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_entire_process_tree_on_unix() {
         let out = run_process(SpawnSpec {
@@ -352,14 +388,14 @@ mod tests {
             .trim()
             .parse()
             .expect("invalid grandchild pid");
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &child_pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success();
+        let mut alive = is_unix_pid_alive_non_zombie(child_pid);
+        for _ in 0..20 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            alive = is_unix_pid_alive_non_zombie(child_pid);
+        }
         assert!(!alive, "grandchild process {child_pid} survived timeout");
     }
 

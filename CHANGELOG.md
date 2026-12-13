@@ -37,6 +37,8 @@ All notable changes to this project will be documented in this file.
 - Rewrote `expand_template` in `src/pipeline.rs` as a single-pass scanner and delimited untrusted pipeline step and verify outputs (`<untrusted_step_output>`, `<untrusted_verify_output>`).
 - Added private `0o700`/`0o600` temp file helpers (`private_temp_dir`, `write_private_file`, `write_file_atomic`) used across `setup.rs`, `devin.rs` (with RAII `TempFileGuard`), `deepseek.rs`, `opencode.rs`, `memory.rs`, `sessions.rs`, `worktree.rs`, and TUI clipboard PNGs.
 - Expanded `redact_secrets` (`Authorization: Basic`, `PGPASSWORD`/`MYSQL_PWD`/lowercase `*_token`, YAML lowercase values, query-string secret parameters, Slack/Discord/Zapier webhook URLs), required HTTPS on `KILO_API_URL`, eliminated the `run_with_timeout` 64 KB stdout pipe deadlock, and escaped `\n`/`\r`/`\t` in `deepseek::yaml_quote`.
+- Added MCP server DoS protections (`MAX_JSONRPC_LINE_BYTES` 4 MiB bounded stdin reader, `MAX_CONCURRENT_REQUESTS` = 32 concurrency cap, `MAX_PIPELINE_STEPS` = 16 for `run_chain`) and graceful stdin-EOF shutdown cancelling in-flight requests and background jobs (`JobStore::cancel_all_and_wait`).
+- Hardened GitHub Actions workflows (least-privilege permissions on `release.yml`, `env:`-passed release tag validation, and an explicit MSRV 1.89 check job in `ci.yml`), made `timeout_kills_entire_process_tree_on_unix` zombie-aware, replaced the `render_freemux_logo` index loop with iterators, and added black-box integration tests for untrusted project configs and oversized MCP requests.
 
 ## [0.4.4] - 2026-12-13
 
