@@ -1,7 +1,7 @@
 # Proje modunda `CLAUDE.md` ve Claude belleği — tasarım
 
 Tarih: 2026-12-13
-Durum: taslak, inceleme bekliyor.
+Durum: onaylandı ve uygulandı.
 
 ## Amaç
 

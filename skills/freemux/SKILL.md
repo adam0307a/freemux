@@ -136,7 +136,7 @@ A worker's output is a **report, not proof**. Before telling the user something 
 ## 6. Platform Notes
 
 - **Windows:** `verify` commands run through `cmd /D /S /C` (on macOS/Linux `sh -c`). `freemux` resolves npm `.cmd` shims and Node script wrappers to the real executable itself, so backends work from PowerShell, Git Bash or cmd without extra setup. If a backend is `missing`, run `freemux doctor` to see how it was resolved.
-- **Shared memory:** project notes live in `.freemux/memory.md`; cross-CLI threads in `~/.freemux/threads/`. Read them for context; write to them only when the user asks.
+- **Shared memory:** project notes live in `.freemux/memory.md`; cross-CLI threads in `~/.freemux/threads/`. Read them for context; write to them only when the user asks. In the TUI's project memory mode, `CLAUDE.md` and Claude Code's auto memory are attached too (read-only).
 - Human-facing features (`freemux tui` / its shortcut `fmx`, `freemux attach`, `freemux skill install`) are documented in the README; you rarely need to call them.
 
 ## Safety Rules
