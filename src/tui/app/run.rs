@@ -238,6 +238,7 @@ impl App {
         self.result = None;
         self.result_prompt = prompt.clone();
         self.result_scroll = usize::MAX;
+        self.invalidate_result_cache();
         self.partial_out.clear();
         self.partial_err.clear();
         self.push_activity(ActivityKind::Info, banner);
@@ -341,6 +342,7 @@ impl App {
                 let p = rest.split(" (").next().unwrap_or(rest).trim();
                 if !p.is_empty() {
                     self.last_worktree_path = Some(p.to_string());
+                    self.invalidate_result_cache();
                 }
             }
             if let Some((kind, text)) = summarize_stdout_line(&line) {
@@ -599,6 +601,7 @@ impl App {
             result: text.clone(),
         });
         self.result_scroll = usize::MAX;
+        self.invalidate_result_cache();
 
         if memory::should_record_turn(self.memory_mode, &status, &prompt, &text) {
             let cwd_now = self.effective_cwd().to_string_lossy().into_owned();

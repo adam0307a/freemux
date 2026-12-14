@@ -56,22 +56,30 @@ pub(super) fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
     let visible: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 
-    let detail = history_detail_lines(app);
+    let entry = app.history.get(app.history_sel);
+    let key = crate::tui::app::HistoryCacheKey::new(
+        app.theme,
+        app.history.len(),
+        app.history_sel,
+        entry,
+    );
     let mut scroll = app.history_detail_scroll;
-    let detail_inner = render_scrollable(
+    let detail_inner = render_cached_scrollable(
         frame,
         cols[1],
         " Run detail ".to_string(),
-        detail,
+        &mut app.history_cache,
+        key,
+        || history_detail_lines_for(entry),
         &mut scroll,
         app.history_detail_focus,
     );
-    register_selectable(app, detail_inner);
     app.history_detail_scroll = scroll;
+    register_selectable(app, detail_inner);
 }
 
-pub(super) fn history_detail_lines(app: &App) -> Vec<Line<'static>> {
-    let Some(entry) = app.history.get(app.history_sel) else {
+fn history_detail_lines_for(entry: Option<&crate::tui::app::HistoryEntry>) -> Vec<Line<'static>> {
+    let Some(entry) = entry else {
         return vec![Line::from(Span::styled(
             "No runs yet — start one in the Run tab with Ctrl+R.",
             Style::default().fg(th().dim),

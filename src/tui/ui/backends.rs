@@ -1,3 +1,5 @@
+use ratatui::buffer::CellWidth;
+
 use super::run::mascot_palette;
 use super::widgets::*;
 use super::*;
@@ -261,7 +263,7 @@ pub(super) fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-/// Greedy word wrap to `width` columns (long words are split).
+/// Greedy word wrap to `width` terminal cells (long words are split).
 pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
@@ -269,15 +271,41 @@ pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
         let mut line = String::new();
         let mut len = 0usize;
         for word in para.split_whitespace() {
-            let mut chars: Vec<char> = word.chars().collect();
-            while chars.len() > width {
+            let word_span = Span::raw(word);
+            let graphemes: Vec<(&str, usize)> = word_span
+                .styled_graphemes(Style::default())
+                .map(|g| (g.symbol, g.symbol.cell_width() as usize))
+                .collect();
+            let mut idx = 0usize;
+            while idx < graphemes.len() {
+                let rem_w: usize = graphemes[idx..].iter().map(|&(_, w)| w).sum();
+                if rem_w <= width {
+                    break;
+                }
                 if len > 0 {
                     out.push(std::mem::take(&mut line));
                     len = 0;
                 }
-                out.push(chars.drain(..width).collect());
+                let mut chunk = String::new();
+                let mut chunk_w = 0usize;
+                while idx < graphemes.len() {
+                    let (sym, w) = graphemes[idx];
+                    if chunk_w > 0 && chunk_w + w > width {
+                        break;
+                    }
+                    chunk.push_str(sym);
+                    chunk_w += w;
+                    idx += 1;
+                    if chunk_w >= width {
+                        break;
+                    }
+                }
+                out.push(chunk);
             }
-            let wlen = chars.len();
+            if idx >= graphemes.len() {
+                continue;
+            }
+            let wlen: usize = graphemes[idx..].iter().map(|&(_, w)| w).sum();
             if len > 0 && len + 1 + wlen > width {
                 out.push(std::mem::take(&mut line));
                 len = 0;
@@ -286,7 +314,9 @@ pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
                 line.push(' ');
                 len += 1;
             }
-            line.extend(chars);
+            for &(sym, _) in &graphemes[idx..] {
+                line.push_str(sym);
+            }
             len += wlen;
         }
         out.push(line);

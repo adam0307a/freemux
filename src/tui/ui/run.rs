@@ -850,7 +850,7 @@ pub(super) const ACTIVITY_MAX_ROWS: usize = 3;
 
 /// Wrap a log entry, indenting continuation rows so entries stay apart.
 pub(super) fn activity_rows(text: &str, width: usize) -> Vec<String> {
-    if text.chars().count() <= width {
+    if display_width(text) <= width {
         return vec![text.to_string()];
     }
     let mut rows = wrap_words(text, width.saturating_sub(2));
@@ -860,8 +860,7 @@ pub(super) fn activity_rows(text: &str, width: usize) -> Vec<String> {
         row.insert_str(0, "  ");
     }
     if cut && let Some(last) = rows.last_mut() {
-        let kept: String = last.chars().take(width.saturating_sub(1)).collect();
-        *last = format!("{kept}…");
+        *last = truncate_with_ellipsis(last, width);
     }
     rows
 }
@@ -1052,7 +1051,6 @@ pub(super) fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         format!(" {} ", parts.join(" · "))
     };
-    let lines = result_lines(app);
     let block = panel_block(&title, focused);
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1069,18 +1067,36 @@ pub(super) fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
         app.mascot.place(Some(lane));
         inner = chat_area;
     }
-    let width = inner.width as usize;
-    let height = inner.height as usize;
-    let rows: usize = lines.iter().map(|l| wrapped_rows(l, width)).sum();
-    let max = rows.saturating_sub(height);
-    if app.result_scroll > max {
-        app.result_scroll = max;
+    let key = crate::tui::app::ResultCacheKey::from_app(app);
+    if app.result_cache.key.as_ref() != Some(&key) {
+        let lines = result_lines(app);
+        app.result_cache.lines = lines;
+        app.result_cache.key = Some(key);
+        app.result_cache.wrapped_width = 0;
+        app.result_cache.row_offsets.clear();
+        #[cfg(test)]
+        {
+            app.result_cache.build_count += 1;
+        }
     }
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((app.result_scroll as u16, 0))
-        .style(Style::default().bg(th().bg_canvas).fg(th().text));
-    frame.render_widget(paragraph, inner);
+    let width = inner.width as usize;
+    if app.result_cache.wrapped_width != width
+        || app.result_cache.row_offsets.len() != app.result_cache.lines.len() + 1
+    {
+        app.result_cache.row_offsets = wrapped_row_offsets(&app.result_cache.lines, width);
+        app.result_cache.wrapped_width = width;
+        #[cfg(test)]
+        {
+            app.result_cache.wrap_count += 1;
+        }
+    }
+    render_wrapped_viewport(
+        frame,
+        inner,
+        &app.result_cache.lines,
+        &app.result_cache.row_offsets,
+        &mut app.result_scroll,
+    );
     register_selectable(app, inner);
 }
 

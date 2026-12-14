@@ -4,6 +4,7 @@ use super::widgets::*;
 use super::*;
 
 pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
+    let theme = app.theme;
     let Some(modal) = app.diff_modal.as_mut() else {
         return;
     };
@@ -96,40 +97,55 @@ pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Paragraph::new(info_lines), header_inner);
     }
 
-    let mut diff_lines: Vec<Line<'static>> = Vec::new();
-    if !modal.diff.stat.is_empty() {
-        for line in modal.diff.stat.lines() {
-            diff_lines.push(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(th().dim),
-            )));
-        }
-        diff_lines.push(Line::from(""));
-    }
-    for line in modal.diff.diff.lines() {
-        let style =
-            if line.starts_with("diff --git") || line.starts_with("+++") || line.starts_with("---")
-            {
-                Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
-            } else if line.starts_with("@@") {
-                Style::default().fg(th().accent)
-            } else if line.starts_with('+') {
-                Style::default().fg(th().ok)
-            } else if line.starts_with('-') {
-                Style::default().fg(th().err)
-            } else {
-                Style::default().fg(th().text)
-            };
-        diff_lines.push(Line::from(Span::styled(line.to_string(), style)));
-    }
+    let diff_key = crate::tui::app::DiffCacheKey {
+        theme,
+        stat_ptr: modal.diff.stat.as_ptr() as usize,
+        stat_len: modal.diff.stat.len(),
+        diff_ptr: modal.diff.diff.as_ptr() as usize,
+        diff_len: modal.diff.diff.len(),
+        worktree_path_len: modal.diff.worktree_path.len(),
+    };
+    let diff = &modal.diff;
+    let title = format!(" Unified Diff ({}) ", diff.worktree_path);
 
     app.hits.diff_view = Some(rows[1]);
     let mut scroll = modal.scroll;
-    let diff_inner = render_scrollable(
+    let diff_inner = render_cached_scrollable(
         frame,
         rows[1],
-        format!(" Unified Diff ({}) ", modal.diff.worktree_path),
-        diff_lines,
+        title,
+        &mut app.diff_cache,
+        diff_key,
+        || {
+            let mut diff_lines: Vec<Line<'static>> = Vec::new();
+            if !diff.stat.is_empty() {
+                for line in diff.stat.lines() {
+                    diff_lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        Style::default().fg(th().dim),
+                    )));
+                }
+                diff_lines.push(Line::from(""));
+            }
+            for line in diff.diff.lines() {
+                let style = if line.starts_with("diff --git")
+                    || line.starts_with("+++")
+                    || line.starts_with("---")
+                {
+                    Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
+                } else if line.starts_with("@@") {
+                    Style::default().fg(th().accent)
+                } else if line.starts_with('+') {
+                    Style::default().fg(th().ok)
+                } else if line.starts_with('-') {
+                    Style::default().fg(th().err)
+                } else {
+                    Style::default().fg(th().text)
+                };
+                diff_lines.push(Line::from(Span::styled(line.to_string(), style)));
+            }
+            diff_lines
+        },
         &mut scroll,
         true,
     );
@@ -235,6 +251,7 @@ pub(super) fn project_heading(label: &str, count: usize, width: usize) -> Line<'
 
 pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let spinner = SPINNER[app.tick % SPINNER.len()];
+    let theme = app.theme;
     let Some(picker) = app.session_picker.as_mut() else {
         return;
     };
@@ -482,31 +499,14 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
 
     // Right: clean extracted context preview
     let mut scroll = picker.preview_scroll;
-    let preview_lines: Vec<Line> = picker
-        .preview_text
-        .lines()
-        .map(|l| {
-            let style = if l.starts_with("## ") && l.ends_with(". User") {
-                Style::default()
-                    .fg(th().accent)
-                    .add_modifier(Modifier::BOLD)
-            } else if l.starts_with("## ") && l.ends_with(". Assistant") {
-                Style::default().fg(th().ok).add_modifier(Modifier::BOLD)
-            } else if l.starts_with("## ")
-                && (l.ends_with(". Tool") || l.ends_with(". Tool Output"))
-            {
-                Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
-            } else if l.starts_with("# ") {
-                Style::default().fg(th().text).add_modifier(Modifier::BOLD)
-            } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
-                Style::default().fg(th().dim)
-            } else {
-                Style::default().fg(th().text_muted)
-            };
-            Line::from(Span::styled(l.to_string(), style))
-        })
-        .collect();
     let export_bytes = picker.preview_bytes;
+    let preview_key = crate::tui::app::SessionPreviewCacheKey {
+        theme,
+        preview_ptr: picker.preview_text.as_ptr() as usize,
+        preview_len: picker.preview_text.len(),
+        preview_bytes: export_bytes,
+    };
+    let preview_text = &picker.preview_text;
     let preview_title = match picker.selected_session() {
         Some(sess) => format!(
             " Preview · {} · {} ({}) · raw {} (F3/Enter) ",
@@ -520,11 +520,37 @@ pub(super) fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) 
             picker.mode.label()
         ),
     };
-    let preview_inner = render_scrollable(
+    let preview_inner = render_cached_scrollable(
         frame,
         cols[1],
         preview_title,
-        preview_lines,
+        &mut app.session_preview_cache,
+        preview_key,
+        || {
+            preview_text
+                .lines()
+                .map(|l| {
+                    let style = if l.starts_with("## ") && l.ends_with(". User") {
+                        Style::default()
+                            .fg(th().accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else if l.starts_with("## ") && l.ends_with(". Assistant") {
+                        Style::default().fg(th().ok).add_modifier(Modifier::BOLD)
+                    } else if l.starts_with("## ")
+                        && (l.ends_with(". Tool") || l.ends_with(". Tool Output"))
+                    {
+                        Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
+                    } else if l.starts_with("# ") {
+                        Style::default().fg(th().text).add_modifier(Modifier::BOLD)
+                    } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
+                        Style::default().fg(th().dim)
+                    } else {
+                        Style::default().fg(th().text_muted)
+                    };
+                    Line::from(Span::styled(l.to_string(), style))
+                })
+                .collect()
+        },
         &mut scroll,
         picker.preview_focus,
     );
@@ -772,7 +798,7 @@ pub(super) fn draw_question_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .scroll((offset as u16, 0)),
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0)),
         rect,
     );
 }

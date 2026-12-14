@@ -522,6 +522,176 @@ pub struct ChatTurn {
     pub result: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResultSig {
+    result_ptr: usize,
+    result_len: usize,
+    elapsed_ms: u64,
+    worktree: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ResultCacheKey {
+    rev: u64,
+    theme: ThemeKind,
+    base_session: Option<(usize, usize, usize, usize, usize)>,
+    chat_turns_len: usize,
+    chat_turns_ptr: usize,
+    last_turn_sig: Option<(usize, usize, usize, usize, usize)>,
+    result_sig: Option<ResultSig>,
+    result_prompt_sig: (usize, usize),
+    active_sig: Option<(BackendKind, usize, usize)>,
+    last_worktree_sig: Option<(usize, usize)>,
+}
+
+impl ResultCacheKey {
+    pub(in crate::tui) fn from_app(app: &App) -> Self {
+        Self {
+            rev: app.result_cache.rev,
+            theme: app.theme,
+            base_session: app.thread.base_session.as_ref().map(|b| {
+                (
+                    b.ide_label.as_ptr() as usize,
+                    b.ide_label.len(),
+                    b.short_id.len(),
+                    b.title.len(),
+                    b.mode_label.len(),
+                )
+            }),
+            chat_turns_len: app.chat_turns.len(),
+            chat_turns_ptr: app.chat_turns.as_ptr() as usize,
+            last_turn_sig: app.chat_turns.last().map(|t| {
+                (
+                    t.prompt.as_ptr() as usize,
+                    t.prompt.len(),
+                    t.result.as_ptr() as usize,
+                    t.result.len(),
+                    t.status.len(),
+                )
+            }),
+            result_sig: app.result.as_ref().map(|r| ResultSig {
+                result_ptr: r.result.as_ptr() as usize,
+                result_len: r.result.len(),
+                elapsed_ms: r.execution_time_ms,
+                worktree: r
+                    .worktree
+                    .as_ref()
+                    .map(|w| (w.worktree_path.as_ptr() as usize, w.worktree_path.len())),
+            }),
+            result_prompt_sig: (app.result_prompt.as_ptr() as usize, app.result_prompt.len()),
+            active_sig: app
+                .active
+                .as_ref()
+                .map(|a| (a.backend, a.label.as_ptr() as usize, a.label.len())),
+            last_worktree_sig: app
+                .last_worktree_path
+                .as_ref()
+                .map(|p| (p.as_ptr() as usize, p.len())),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(in crate::tui) struct ResultRenderCache {
+    pub rev: u64,
+    pub key: Option<ResultCacheKey>,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub wrapped_width: usize,
+    pub row_offsets: Vec<usize>,
+    #[cfg(test)]
+    pub build_count: usize,
+    #[cfg(test)]
+    pub wrap_count: usize,
+}
+
+#[derive(Debug)]
+pub(in crate::tui) struct ScrollLinesCache<K> {
+    pub key: Option<K>,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub wrapped_width: usize,
+    pub row_offsets: Vec<usize>,
+    #[cfg(test)]
+    pub build_count: usize,
+    #[cfg(test)]
+    pub wrap_count: usize,
+}
+
+impl<K> Default for ScrollLinesCache<K> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            lines: Vec::new(),
+            wrapped_width: 0,
+            row_offsets: Vec::new(),
+            #[cfg(test)]
+            build_count: 0,
+            #[cfg(test)]
+            wrap_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct DiffCacheKey {
+    pub theme: ThemeKind,
+    pub stat_ptr: usize,
+    pub stat_len: usize,
+    pub diff_ptr: usize,
+    pub diff_len: usize,
+    pub worktree_path_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct HistoryEntrySig {
+    index: usize,
+    prompt_ptr: usize,
+    prompt_len: usize,
+    result_ptr: usize,
+    result_len: usize,
+    elapsed_ms: u64,
+    status_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct HistoryCacheKey {
+    theme: ThemeKind,
+    history_len: usize,
+    sel: usize,
+    entry_sig: Option<HistoryEntrySig>,
+}
+
+impl HistoryCacheKey {
+    pub(in crate::tui) fn new(
+        theme: ThemeKind,
+        history_len: usize,
+        sel: usize,
+        entry: Option<&HistoryEntry>,
+    ) -> Self {
+        Self {
+            theme,
+            history_len,
+            sel,
+            entry_sig: entry.map(|e| HistoryEntrySig {
+                index: e.index,
+                prompt_ptr: e.prompt.as_ptr() as usize,
+                prompt_len: e.prompt.len(),
+                result_ptr: e.result.as_ptr() as usize,
+                result_len: e.result.len(),
+                elapsed_ms: e.elapsed_ms,
+                status_len: e.status.len(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct SessionPreviewCacheKey {
+    pub theme: ThemeKind,
+    pub preview_ptr: usize,
+    pub preview_len: usize,
+    pub preview_bytes: u64,
+}
+
 /// Good enough for picking a tip; a v4 UUID spares a dependency on `rand`.
 pub(in crate::tui::app) fn random_number() -> usize {
     uuid::Uuid::new_v4().as_u128() as usize
@@ -1376,6 +1546,7 @@ pub struct App {
     pub result_scroll: usize,
     /// Chronological turns rendered in the Chat stream.
     pub chat_turns: Vec<ChatTurn>,
+    pub(in crate::tui) result_cache: ResultRenderCache,
     partial_out: String,
     partial_err: String,
     run_tx: mpsc::UnboundedSender<RunEvent>,
@@ -1388,6 +1559,9 @@ pub struct App {
     pub history_sel: usize,
     pub history_detail_focus: bool,
     pub history_detail_scroll: usize,
+    pub(in crate::tui) diff_cache: ScrollLinesCache<DiffCacheKey>,
+    pub(in crate::tui) history_cache: ScrollLinesCache<HistoryCacheKey>,
+    pub(in crate::tui) session_preview_cache: ScrollLinesCache<SessionPreviewCacheKey>,
 
     pub status: Option<StatusMsg>,
     pub hits: HitAreas,
@@ -1537,6 +1711,7 @@ impl App {
             result_prompt: String::new(),
             result_scroll: 0,
             chat_turns: Vec::new(),
+            result_cache: ResultRenderCache::default(),
             partial_out: String::new(),
             partial_err: String::new(),
             run_tx,
@@ -1547,6 +1722,9 @@ impl App {
             history_sel: 0,
             history_detail_focus: false,
             history_detail_scroll: 0,
+            diff_cache: ScrollLinesCache::default(),
+            history_cache: ScrollLinesCache::default(),
+            session_preview_cache: ScrollLinesCache::default(),
             status: None,
             hits: HitAreas::default(),
             screen: ScreenBuffer::default(),
@@ -1653,6 +1831,7 @@ impl App {
                     mode_label: mode_label.clone(),
                     markdown,
                 });
+                self.invalidate_result_cache();
             }
             self.ide_context = Some(AttachedIdeContext {
                 ide_label: label.clone(),
@@ -2049,6 +2228,10 @@ impl App {
         }
     }
 
+    pub(in crate::tui::app) fn invalidate_result_cache(&mut self) {
+        self.result_cache.rev = self.result_cache.rev.wrapping_add(1);
+    }
+
     pub(in crate::tui::app) fn sync_chat_turns_from_thread(&mut self) {
         self.chat_turns = self
             .thread
@@ -2066,6 +2249,7 @@ impl App {
                 result: t.result.clone(),
             })
             .collect();
+        self.invalidate_result_cache();
     }
 
     pub(in crate::tui::app) fn has_local_esc_target(&self) -> bool {

@@ -1020,3 +1020,272 @@ fn slash_menu_and_backend_picker_render_cleanly() {
     assert!(modal_text.contains("esc"), "{modal_text}");
     assert!(app.hits.backend_picker.is_some());
 }
+
+fn ratatui_wrapped_row_count(line: &Line<'static>, width: u16) -> usize {
+    let h = 64u16;
+    let mut terminal = Terminal::new(TestBackend::new(width, h)).unwrap();
+    terminal
+        .draw(|frame| {
+            let p = Paragraph::new(vec![line.clone(), Line::from("Z")])
+                .wrap(Wrap { trim: false });
+            frame.render_widget(p, Rect::new(0, 0, width, h));
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    (0..h)
+        .find(|&y| {
+            let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            row.starts_with('Z')
+        })
+        .expect("marker line should render within 64 rows") as usize
+}
+
+#[test]
+fn wrapped_rows_matches_ratatui_word_wrap_for_words_cjk_and_emoji() {
+    let cases: Vec<(Line<'static>, u16)> = vec![
+        (Line::from("12345 123456 123456"), 10),
+        (
+            Line::from(vec![
+                Span::raw("12345 "),
+                Span::styled("123456", Style::default().fg(Color::Yellow)),
+                Span::raw(" 123456"),
+            ]),
+            10,
+        ),
+        (Line::from("你好世界你好世界"), 10),
+        (Line::from("你好世界你好世界"), 9),
+        (Line::from("e\u{0301} 🚀🔥✨ test"), 8),
+        (Line::from(""), 10),
+        (Line::from("            "), 5),
+        (Line::from("   leading and trailing   "), 8),
+        (Line::from("supercalifragilisticexpialidocious"), 10),
+        (Line::from("1234567890 "), 10),
+    ];
+
+    for (line, width) in cases {
+        let expected = ratatui_wrapped_row_count(&line, width);
+        let actual = wrapped_rows(&line, width as usize);
+        assert_eq!(actual, expected, "width={width}, line={line:?}");
+    }
+}
+
+#[test]
+fn result_scroll_beyond_u16_max_renders_bottom_without_wrapping() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.run_options_open = false;
+
+    let mut body = String::with_capacity(70_010 * 10);
+    for i in 0..70_000 {
+        body.push_str("line ");
+        body.push_str(&i.to_string());
+        body.push('\n');
+    }
+    body.push_str("BOTTOM-MARKER-70000");
+
+    app.chat_turns.push(crate::tui::app::ChatTurn {
+        prompt: "first prompt".to_string(),
+        backend: "claude".to_string(),
+        model: None,
+        status: "success".to_string(),
+        elapsed_ms: Some(100),
+        session_id: None,
+        fallback_from: None,
+        worktree_summary: None,
+        result: body,
+    });
+    app.result_scroll = usize::MAX;
+
+    let screen = render(&mut app, 100, 30);
+    assert!(
+        app.result_scroll > u16::MAX as usize,
+        "scroll={}",
+        app.result_scroll
+    );
+    assert!(screen.contains("BOTTOM-MARKER-70000"), "{screen}");
+    assert!(!screen.contains("▸ You"), "{screen}");
+    assert!(!screen.contains("line 0\n"), "{screen}");
+}
+
+#[test]
+fn single_giant_line_scrolls_beyond_u16_max_without_truncation() {
+    let mut text = "abcdefghij ".repeat(66_000);
+    text.push_str("GIANT-TAIL");
+    let lines = vec![Line::from(text)];
+    let width = 10u16;
+    let height = 6u16;
+    let offsets = wrapped_row_offsets(&lines, width as usize);
+    let mut scroll = usize::MAX;
+
+    set_active_theme(ThemeKind::TokyoNight);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            render_wrapped_viewport(frame, Rect::new(0, 0, width, height), &lines, &offsets, &mut scroll);
+        })
+        .unwrap();
+
+    assert!(scroll > u16::MAX as usize, "scroll={scroll}");
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(screen.contains("GIANT-TAIL"), "{screen}");
+}
+
+#[test]
+fn result_lines_cache_reuses_lines_across_scrolls_and_only_rewraps_on_resize() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.run_options_open = false;
+    app.chat_turns.push(crate::tui::app::ChatTurn {
+        prompt: "p1".to_string(),
+        backend: "codex".to_string(),
+        model: None,
+        status: "success".to_string(),
+        elapsed_ms: Some(50),
+        session_id: None,
+        fallback_from: None,
+        worktree_summary: None,
+        result: "alpha beta gamma delta epsilon\n".repeat(40),
+    });
+
+    app.result_scroll = 0;
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(app.result_cache.build_count, 1);
+    assert_eq!(app.result_cache.wrap_count, 1);
+
+    app.result_scroll = 5;
+    let _ = render(&mut app, 100, 30);
+    assert_eq!(app.result_cache.build_count, 1);
+    assert_eq!(app.result_cache.wrap_count, 1);
+
+    let _ = render(&mut app, 80, 30);
+    assert_eq!(app.result_cache.build_count, 1);
+    assert_eq!(app.result_cache.wrap_count, 2);
+
+    app.theme = ThemeKind::CatppuccinMocha;
+    let _ = render(&mut app, 80, 30);
+    assert_eq!(app.result_cache.build_count, 2);
+    assert_eq!(app.result_cache.wrap_count, 3);
+
+    app.chat_turns.push(crate::tui::app::ChatTurn {
+        prompt: "p2".to_string(),
+        backend: "claude".to_string(),
+        model: None,
+        status: "success".to_string(),
+        elapsed_ms: Some(25),
+        session_id: None,
+        fallback_from: None,
+        worktree_summary: None,
+        result: "SECOND-TURN-MARKER".to_string(),
+    });
+    app.result_scroll = usize::MAX;
+    let screen = render(&mut app, 80, 30);
+    assert_eq!(app.result_cache.build_count, 3);
+    assert!(screen.contains("SECOND-TURN-MARKER"), "{screen}");
+}
+
+#[test]
+fn truncate_end_and_activity_rows_respect_unicode_display_width() {
+    let truncated = truncate_end("你好世界你好世界", 7);
+    assert!(display_width(&truncated) <= 7, "{truncated}");
+    assert!(truncated.ends_with('…'), "{truncated}");
+    assert_eq!(truncate_end("你好世界", 8), "你好世界");
+
+    let text = "你好世界 ".repeat(20);
+    let rows = activity_rows(&text, 12);
+    assert_eq!(rows.len(), ACTIVITY_MAX_ROWS, "{rows:?}");
+    assert!(rows[ACTIVITY_MAX_ROWS - 1].ends_with('…'), "{rows:?}");
+    assert!(
+        rows.iter().all(|r| display_width(r) <= 12),
+        "exceeded width 12: {rows:?}"
+    );
+}
+
+#[test]
+fn diff_history_and_session_preview_caches_reuse_lines_across_scrolls() {
+    // 1. Diff modal
+    let mut app = test_app();
+    app.diff_modal = Some(crate::tui::app::DiffModal {
+        diff: crate::worktree::WorktreeDiff {
+            repo_root: "/tmp/repo".to_string(),
+            worktree_path: "/tmp/wt".to_string(),
+            stat: " 1 file changed".to_string(),
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            diff: "+alpha beta gamma\n-delta epsilon\n".repeat(30),
+            truncated: false,
+            includes_uncommitted: false,
+            base_commit: "abc1234".to_string(),
+            verify: None,
+        },
+        scroll: 0,
+        busy: None,
+    });
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.diff_cache.build_count, 1);
+    assert_eq!(app.diff_cache.wrap_count, 1);
+    app.diff_modal.as_mut().unwrap().scroll = 3;
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.diff_cache.build_count, 1);
+    assert_eq!(app.diff_cache.wrap_count, 1);
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.diff_cache.build_count, 1);
+    assert_eq!(app.diff_cache.wrap_count, 2);
+    app.theme = ThemeKind::CatppuccinMocha;
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.diff_cache.build_count, 2);
+
+    // 2. History detail
+    let mut app = test_app();
+    app.tab = Tab::History;
+    app.history.push(crate::tui::app::HistoryEntry {
+        index: 1,
+        label: "opencode".to_string(),
+        backend: BackendKind::Opencode,
+        model: None,
+        status: "success".to_string(),
+        elapsed_ms: 100,
+        session_id: None,
+        prompt: "hello".to_string(),
+        result: "world line content\n".repeat(40),
+    });
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.history_cache.build_count, 1);
+    assert_eq!(app.history_cache.wrap_count, 1);
+    app.history_detail_scroll = 4;
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.history_cache.build_count, 1);
+    assert_eq!(app.history_cache.wrap_count, 1);
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.history_cache.build_count, 1);
+    assert_eq!(app.history_cache.wrap_count, 2);
+    app.theme = ThemeKind::CatppuccinMocha;
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.history_cache.build_count, 2);
+
+    // 3. Session preview
+    let mut app = test_app();
+    let mut picker = crate::tui::app::SessionPicker::from_sessions(None, Vec::new());
+    picker.preview_text = "# Heading\n\nline of preview text\n".repeat(30);
+    picker.preview_bytes = 512;
+    app.session_picker = Some(picker);
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.session_preview_cache.build_count, 1);
+    assert_eq!(app.session_preview_cache.wrap_count, 1);
+    app.session_picker.as_mut().unwrap().preview_scroll = 2;
+    let _ = render(&mut app, 110, 32);
+    assert_eq!(app.session_preview_cache.build_count, 1);
+    assert_eq!(app.session_preview_cache.wrap_count, 1);
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.session_preview_cache.build_count, 1);
+    assert_eq!(app.session_preview_cache.wrap_count, 2);
+    app.theme = ThemeKind::CatppuccinMocha;
+    let _ = render(&mut app, 90, 32);
+    assert_eq!(app.session_preview_cache.build_count, 2);
+}

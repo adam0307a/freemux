@@ -607,13 +607,17 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.roles_detail_scroll = self.roles_detail_scroll.saturating_sub(1)
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.roles_detail_scroll += 1,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.roles_detail_scroll = self.roles_detail_scroll.saturating_add(1)
+                }
                 KeyCode::PageUp => {
                     self.roles_detail_scroll = self.roles_detail_scroll.saturating_sub(10)
                 }
-                KeyCode::PageDown => self.roles_detail_scroll += 10,
+                KeyCode::PageDown => {
+                    self.roles_detail_scroll = self.roles_detail_scroll.saturating_add(10)
+                }
                 KeyCode::Home => self.roles_detail_scroll = 0,
-                KeyCode::End => self.roles_detail_scroll = 100_000,
+                KeyCode::End => self.roles_detail_scroll = usize::MAX,
                 KeyCode::Char('q') | KeyCode::Esc => self.quit(),
                 _ => {}
             }
@@ -663,13 +667,17 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => {
                         picker.detail_scroll = picker.detail_scroll.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => picker.detail_scroll += 1,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        picker.detail_scroll = picker.detail_scroll.saturating_add(1);
+                    }
                     KeyCode::PageUp => {
                         picker.detail_scroll = picker.detail_scroll.saturating_sub(10);
                     }
-                    KeyCode::PageDown => picker.detail_scroll += 10,
+                    KeyCode::PageDown => {
+                        picker.detail_scroll = picker.detail_scroll.saturating_add(10);
+                    }
                     KeyCode::Home => picker.detail_scroll = 0,
-                    KeyCode::End => picker.detail_scroll = 100_000,
+                    KeyCode::End => picker.detail_scroll = usize::MAX,
                     _ => {}
                 },
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -792,13 +800,17 @@ impl App {
                         KeyCode::Up | KeyCode::Char('k') => {
                             modal.preview_scroll = modal.preview_scroll.saturating_sub(1);
                         }
-                        KeyCode::Down | KeyCode::Char('j') => modal.preview_scroll += 1,
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            modal.preview_scroll = modal.preview_scroll.saturating_add(1);
+                        }
                         KeyCode::PageUp => {
                             modal.preview_scroll = modal.preview_scroll.saturating_sub(10);
                         }
-                        KeyCode::PageDown => modal.preview_scroll += 10,
+                        KeyCode::PageDown => {
+                            modal.preview_scroll = modal.preview_scroll.saturating_add(10);
+                        }
                         KeyCode::Home => modal.preview_scroll = 0,
-                        KeyCode::End => modal.preview_scroll = 100_000,
+                        KeyCode::End => modal.preview_scroll = usize::MAX,
                         KeyCode::Char('a') => action = Action::ImportOne,
                         KeyCode::Char('A') => action = Action::ImportAll,
                         KeyCode::Enter => action = Action::EditOne,
@@ -895,13 +907,17 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.history_detail_scroll = self.history_detail_scroll.saturating_sub(1)
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.history_detail_scroll += 1,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.history_detail_scroll = self.history_detail_scroll.saturating_add(1)
+                }
                 KeyCode::PageUp => {
                     self.history_detail_scroll = self.history_detail_scroll.saturating_sub(10)
                 }
-                KeyCode::PageDown => self.history_detail_scroll += 10,
+                KeyCode::PageDown => {
+                    self.history_detail_scroll = self.history_detail_scroll.saturating_add(10)
+                }
                 KeyCode::Home => self.history_detail_scroll = 0,
-                KeyCode::End => self.history_detail_scroll = 100_000,
+                KeyCode::End => self.history_detail_scroll = usize::MAX,
                 KeyCode::Char('q') | KeyCode::Esc => self.quit(),
                 _ => {}
             }
@@ -1123,7 +1139,7 @@ impl App {
             }
             KeyCode::PageUp => self.activity_back = self.activity_back.saturating_add(10),
             KeyCode::PageDown => self.activity_back = self.activity_back.saturating_sub(10),
-            KeyCode::Home => self.activity_back = 100_000,
+            KeyCode::Home => self.activity_back = usize::MAX,
             KeyCode::End => self.activity_back = 0,
             KeyCode::Char('q') | KeyCode::Esc => self.quit(),
             _ => {}
@@ -1135,11 +1151,13 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.result_scroll = self.result_scroll.saturating_sub(1)
             }
-            KeyCode::Down | KeyCode::Char('j') => self.result_scroll += 1,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.result_scroll = self.result_scroll.saturating_add(1)
+            }
             KeyCode::PageUp => self.result_scroll = self.result_scroll.saturating_sub(10),
-            KeyCode::PageDown => self.result_scroll += 10,
+            KeyCode::PageDown => self.result_scroll = self.result_scroll.saturating_add(10),
             KeyCode::Home => self.result_scroll = 0,
-            KeyCode::End => self.result_scroll = 100_000,
+            KeyCode::End => self.result_scroll = usize::MAX,
             KeyCode::Char('q') | KeyCode::Esc => self.quit(),
             _ => {}
         }

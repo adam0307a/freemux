@@ -1922,3 +1922,23 @@ fn wallpaper_modal_toggles_keep_terminal_on_exit_and_reverts_on_esc() {
     assert!(app.wallpaper_modal.is_none());
     assert!(app.keep_terminal_on_exit);
 }
+
+#[test]
+fn result_scroll_keys_saturate_instead_of_overflowing() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.run_focus = RunFocus::Result;
+
+    app.handle_key(key(KeyCode::End));
+    assert_eq!(app.result_scroll, usize::MAX);
+
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::PageDown));
+    assert_eq!(app.result_scroll, usize::MAX);
+
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.result_scroll, usize::MAX - 1);
+
+    app.handle_key(key(KeyCode::Home));
+    assert_eq!(app.result_scroll, 0);
+}

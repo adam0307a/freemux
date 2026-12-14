@@ -44,11 +44,13 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => {
                     modal.scroll = modal.scroll.saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => modal.scroll += 1,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    modal.scroll = modal.scroll.saturating_add(1);
+                }
                 KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(12),
-                KeyCode::PageDown => modal.scroll += 12,
+                KeyCode::PageDown => modal.scroll = modal.scroll.saturating_add(12),
                 KeyCode::Home => modal.scroll = 0,
-                KeyCode::End => modal.scroll = 100_000,
+                KeyCode::End => modal.scroll = usize::MAX,
                 _ => {}
             }
         }
@@ -185,13 +187,17 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => {
                         picker.preview_scroll = picker.preview_scroll.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => picker.preview_scroll += 1,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        picker.preview_scroll = picker.preview_scroll.saturating_add(1);
+                    }
                     KeyCode::PageUp => {
                         picker.preview_scroll = picker.preview_scroll.saturating_sub(10);
                     }
-                    KeyCode::PageDown => picker.preview_scroll += 10,
+                    KeyCode::PageDown => {
+                        picker.preview_scroll = picker.preview_scroll.saturating_add(10);
+                    }
                     KeyCode::Home => picker.preview_scroll = 0,
-                    KeyCode::End => picker.preview_scroll = 100_000,
+                    KeyCode::End => picker.preview_scroll = usize::MAX,
                     KeyCode::Char('q') => action = Action::Close,
                     _ => {}
                 },
@@ -233,6 +239,7 @@ impl App {
         self.result = None;
         self.result_prompt.clear();
         self.result_scroll = 0;
+        self.invalidate_result_cache();
         self.set_status(
             format!("Started fresh freemux thread ({}).", self.thread.id),
             MsgKind::Ok,
@@ -323,6 +330,7 @@ impl App {
                         mode_label: mode.label().to_string(),
                         markdown,
                     });
+                    self.invalidate_result_cache();
                 }
                 self.ide_context = Some(AttachedIdeContext {
                     ide_label: sess.ide.label().to_string(),
@@ -668,7 +676,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 if let Some(m) = self.skill_modal.as_mut() {
                     if m.preview_focus {
-                        m.preview_scroll += 1;
+                        m.preview_scroll = m.preview_scroll.saturating_add(1);
                     } else if m.selected + 1 < m.targets.len() {
                         m.selected += 1;
                     }
@@ -681,7 +689,7 @@ impl App {
             }
             KeyCode::PageDown => {
                 if let Some(m) = self.skill_modal.as_mut() {
-                    m.preview_scroll += 10;
+                    m.preview_scroll = m.preview_scroll.saturating_add(10);
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('i') => {
@@ -1014,6 +1022,7 @@ impl App {
         self.result_prompt.clear();
         self.result_scroll = 0;
         self.chat_turns.clear();
+        self.invalidate_result_cache();
         self.partial_out.clear();
         self.partial_err.clear();
         self.set_status("Output cleared.", MsgKind::Info);
