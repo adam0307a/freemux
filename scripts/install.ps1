@@ -15,7 +15,8 @@ $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/l
 $tag = $release.tag_name
 if (-not $tag) { throw "Could not determine latest release tag." }
 
-$assetName = "freemux-$tag-windows-x86_64.zip"
+$archTag = if ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") { "aarch64" } else { "x86_64" }
+$assetName = "freemux-$tag-windows-$archTag.zip"
 $downloadUrl = "https://github.com/$Repo/releases/download/$tag/$assetName"
 $sumsUrl = "https://github.com/$Repo/releases/download/$tag/SHA256SUMS.txt"
 

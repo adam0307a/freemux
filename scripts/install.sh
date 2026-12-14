@@ -28,6 +28,11 @@ case "$ARCH" in
 esac
 
 TARGET="${OS_TAG}-${ARCH_TAG}"
+if [ "$TARGET" = "linux-x86_64" ]; then
+  if (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl) || ls /lib/ld-musl-x86_64.so.* >/dev/null 2>&1; then
+    TARGET="linux-x86_64-musl"
+  fi
+fi
 
 echo "Fetching latest freemux release from GitHub..."
 TAG="$(curl -fsSL -H "User-Agent: freemux-installer" "https://api.github.com/repos/$REPO/releases/latest" \
