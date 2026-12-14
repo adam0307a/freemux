@@ -162,6 +162,7 @@ pub(super) fn role_detail_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 pub(super) fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
+    let see_through = app.transparency > 0 || app.wallpaper.is_active();
     let Some(draft) = app.role_draft.as_mut() else {
         return;
     };
@@ -215,7 +216,10 @@ pub(super) fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         (1, true) => " System prompt · ALL SELECTED ".to_string(),
         (n, true) => format!(" System prompt · {n} lines · ALL SELECTED "),
     };
-    let prompt_block = surface_block(&prompt_title, focused);
+    let mut prompt_block = surface_block(&prompt_title, focused);
+    if see_through {
+        prompt_block = prompt_block.style(Style::default().bg(th().bg_canvas).fg(th().text));
+    }
     let prompt_inner = prompt_block.inner(prompt_area);
     frame.render_widget(prompt_block, prompt_area);
     if prompt_inner.width == 0 || prompt_inner.height == 0 {

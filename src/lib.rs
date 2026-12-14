@@ -163,6 +163,9 @@ enum Commands {
         /// Run steps in isolated git worktrees
         #[arg(long)]
         worktree: bool,
+        /// Use a separate fresh worktree per step instead of sharing one worktree across the chain
+        #[arg(long)]
+        no_share_worktree: bool,
         /// Shell command run inside each worktree step after it finishes (e.g. "cargo test")
         #[arg(long)]
         verify: Option<String>,
@@ -234,6 +237,9 @@ enum Commands {
         /// Attach the untouched raw session log file instead of clean Markdown
         #[arg(long)]
         raw: bool,
+        /// Background wallpaper image path, "desktop", or "none" to clear
+        #[arg(long, value_name = "PATH|desktop|none")]
+        wallpaper: Option<String>,
     },
     /// Attach a local IDE or agent CLI session and open the TUI on Run
     Attach {
@@ -262,6 +268,9 @@ enum Commands {
         /// Output machine-readable JSON (with --list)
         #[arg(long)]
         json: bool,
+        /// Background wallpaper image path, "desktop", or "none" to clear
+        #[arg(long, value_name = "PATH|desktop|none")]
+        wallpaper: Option<String>,
     },
     /// List recent local IDE and agent CLI sessions
     Sessions {
@@ -650,6 +659,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             full,
             history,
             raw,
+            wallpaper,
         }) => {
             #[cfg(feature = "tui")]
             {
@@ -680,11 +690,11 @@ pub async fn run(entry: Entry) -> Result<()> {
                         cwd: Some(c),
                     })
                 };
-                crate::tui::run(cfg, initial).await?;
+                crate::tui::run(cfg, initial, wallpaper).await?;
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (config, attach, session, cwd, full, history, raw);
+                let _ = (config, attach, session, cwd, full, history, raw, wallpaper);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
@@ -700,6 +710,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             raw,
             list,
             json: as_json,
+            wallpaper,
         }) => {
             if list {
                 let items = discover_sessions(Some(ide), 25);
@@ -724,11 +735,11 @@ pub async fn run(entry: Entry) -> Result<()> {
                     context_file: ctx_path,
                     cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
                 };
-                crate::tui::run(cfg, Some(initial)).await?;
+                crate::tui::run(cfg, Some(initial), wallpaper).await?;
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (ide, session, config, cwd, full, history, raw);
+                let _ = (ide, session, config, cwd, full, history, raw, wallpaper);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
@@ -753,6 +764,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             cwd,
             files,
             worktree,
+            no_share_worktree,
             verify,
             continue_on_error,
             list,
@@ -793,31 +805,39 @@ pub async fn run(entry: Entry) -> Result<()> {
                 None => std::env::current_dir()?,
             };
 
-            let (pipeline_name, resolved_steps, mut stop_on_error) = if let Some(name) = pipeline {
-                let pipe = cfg.pipelines.get(&name).ok_or_else(|| {
-                    anyhow::anyhow!("Pipeline '{name}' not found in configuration.")
-                })?;
-                (Some(name), pipe.steps.clone(), pipe.stop_on_error)
-            } else if let Some(spec) = steps {
-                (
-                    Some(spec.clone()),
-                    parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?,
-                    true,
-                )
-            } else if !step.is_empty() {
-                let mut parsed = Vec::with_capacity(step.len());
-                for s in &step {
-                    parsed.push(parse_step_spec(&cfg, s).map_err(anyhow::Error::msg)?);
-                }
-                (None, parsed, true)
-            } else {
-                anyhow::bail!(
-                    "Specify --pipeline <name>, --steps \"a->b\", or --step <spec> (or pass --list)."
-                );
-            };
+            let (pipeline_name, resolved_steps, mut stop_on_error, default_share_worktree) =
+                if let Some(name) = pipeline {
+                    let pipe = cfg.pipelines.get(&name).ok_or_else(|| {
+                        anyhow::anyhow!("Pipeline '{name}' not found in configuration.")
+                    })?;
+                    (
+                        Some(name),
+                        pipe.steps.clone(),
+                        pipe.stop_on_error,
+                        pipe.share_worktree,
+                    )
+                } else if let Some(spec) = steps {
+                    (
+                        Some(spec.clone()),
+                        parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?,
+                        true,
+                        true,
+                    )
+                } else if !step.is_empty() {
+                    let mut parsed = Vec::with_capacity(step.len());
+                    for s in &step {
+                        parsed.push(parse_step_spec(&cfg, s).map_err(anyhow::Error::msg)?);
+                    }
+                    (None, parsed, true, true)
+                } else {
+                    anyhow::bail!(
+                        "Specify --pipeline <name>, --steps \"a->b\", or --step <spec> (or pass --list)."
+                    );
+                };
             if continue_on_error {
                 stop_on_error = false;
             }
+            let share_worktree = !no_share_worktree && default_share_worktree;
 
             let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ProcessEvent>();
             let printer = if !as_json {
@@ -847,6 +867,7 @@ pub async fn run(entry: Entry) -> Result<()> {
                     files,
                     stop_on_error,
                     default_worktree: worktree,
+                    share_worktree,
                     default_verify: verify,
                     events: if as_json { None } else { Some(event_tx) },
                     cancel: None,
@@ -863,17 +884,38 @@ pub async fn run(entry: Entry) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!("{}", res.final_output);
-                for st in &res.steps {
-                    if let Some(wt) = &st.worktree {
+                if let Some(wt) = &res.worktree {
+                    eprintln!(
+                        "\n[freemux worktree] {} file(s) changed (+{} -{}) at {}",
+                        wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                    );
+                    if !wt.stat.is_empty() {
+                        eprintln!("{}", wt.stat);
+                    }
+                    if let Some(v) = &wt.verify {
                         eprintln!(
-                            "\n[freemux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
-                            st.index,
-                            st.name,
-                            wt.files_changed,
-                            wt.insertions,
-                            wt.deletions,
-                            wt.worktree_path
+                            "[freemux verify] `{}` {} ({} ms)",
+                            v.command,
+                            if v.passed { "passed" } else { "FAILED" },
+                            v.elapsed_ms
                         );
+                        if !v.passed {
+                            eprintln!("{}", v.output_tail);
+                        }
+                    }
+                } else {
+                    for st in &res.steps {
+                        if let Some(wt) = &st.worktree {
+                            eprintln!(
+                                "\n[freemux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
+                                st.index,
+                                st.name,
+                                wt.files_changed,
+                                wt.insertions,
+                                wt.deletions,
+                                wt.worktree_path
+                            );
+                        }
                     }
                 }
                 eprintln!(

@@ -3,7 +3,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
@@ -13,6 +13,15 @@ use crate::resolver::ResolvedCommand;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound for a carried-over incomplete UTF-8 sequence.
 const MAX_PENDING_BYTES: usize = 16;
+/// Conservative Windows `CreateProcessW` command-line budget (OS limit is 32,767 UTF-16 code units).
+const MAX_WINDOWS_CMDLINE_UTF16: usize = 30_000;
+/// Conservative `cmd.exe` command-line budget for `.cmd` fallbacks (OS limit is ~8,191 chars).
+const MAX_WINDOWS_CMD_FALLBACK_UTF16: usize = 7_500;
+/// Conservative single-argument byte budget for Unix `MAX_ARG_STRLEN` (Linux limit is 128 KiB).
+const MAX_UNIX_SINGLE_ARG_BYTES: usize = 120 * 1024;
+/// Conservative total argv byte budget for Unix `ARG_MAX` (macOS limit is 256 KiB shared with env).
+const MAX_UNIX_TOTAL_ARGS_BYTES: usize = 200 * 1024;
+const STDIN_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Live output chunk emitted while a backend process is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +39,8 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    /// Optional UTF-8 payload streamed to the child's `stdin` before EOF.
+    pub stdin: Option<String>,
     /// Optional sink for live stdout/stderr chunks (used by the TUI).
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     /// Optional cancellation channel; send `true` to terminate the process tree.
@@ -46,9 +57,23 @@ pub struct ProcessOutput {
     pub elapsed_ms: u64,
 }
 
-/// Spawn a process with `stdin = null`, bounded concurrent stdout/stderr readers,
-/// and deterministic timeout, cancellation and process-tree termination.
-pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
+fn estimate_windows_cmdline_utf16(
+    program: &std::path::Path,
+    prefix_args: &[String],
+    args: &[String],
+) -> usize {
+    let arg_units = |s: &str| {
+        s.encode_utf16().count() + 3 + s.chars().filter(|&c| c == '"' || c == '\\').count()
+    };
+    let prog = program.to_string_lossy();
+    let mut total = arg_units(&prog);
+    for a in prefix_args.iter().chain(args.iter()) {
+        total = total.saturating_add(arg_units(a));
+    }
+    total
+}
+
+fn validate_spawn_limits(spec: &SpawnSpec, is_windows: bool) -> Result<()> {
     if spec.command.resolution_kind == crate::resolver::ResolutionKind::WindowsCmdFallback {
         for arg in spec.command.prefix_args.iter().chain(spec.args.iter()) {
             if arg.contains(['\r', '\n', '\0']) {
@@ -60,12 +85,68 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
         }
     }
 
+    if is_windows {
+        let est = estimate_windows_cmdline_utf16(
+            &spec.command.program,
+            &spec.command.prefix_args,
+            &spec.args,
+        );
+        if spec.command.resolution_kind == crate::resolver::ResolutionKind::WindowsCmdFallback
+            && est > MAX_WINDOWS_CMD_FALLBACK_UTF16
+        {
+            anyhow::bail!(
+                "Command line (~{est} chars) exceeds the Windows .cmd fallback limit (8,191 chars). Attach large context via files (-f), install a native binary/Node shim, or use a stdin-streaming backend (claude, codex, devin)."
+            );
+        }
+        if est > MAX_WINDOWS_CMDLINE_UTF16 {
+            anyhow::bail!(
+                "Command line (~{est} UTF-16 chars) exceeds the Windows CreateProcess limit (32,767 chars). Attach large context via files (-f) or use a stdin-streaming backend (claude, codex, devin)."
+            );
+        }
+    } else {
+        let mut total_bytes = spec
+            .command
+            .program
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            .saturating_add(1);
+        for arg in spec.command.prefix_args.iter().chain(spec.args.iter()) {
+            if arg.len() > MAX_UNIX_SINGLE_ARG_BYTES {
+                anyhow::bail!(
+                    "Single argument ({} KiB) exceeds Unix MAX_ARG_STRLEN safety limit (128 KiB). Attach large context via files (-f) or use a stdin-streaming backend (claude, codex, devin).",
+                    arg.len() / 1024
+                );
+            }
+            total_bytes = total_bytes.saturating_add(arg.len()).saturating_add(1);
+        }
+        if total_bytes > MAX_UNIX_TOTAL_ARGS_BYTES {
+            anyhow::bail!(
+                "Combined command-line arguments ({} KiB) exceed Unix ARG_MAX safety limit. Attach large context via files (-f) or use a stdin-streaming backend (claude, codex, devin).",
+                total_bytes / 1024
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Spawn a process with optional piped `stdin` or `stdin = null`, bounded concurrent stdout/stderr readers,
+/// and deterministic timeout, cancellation and process-tree termination.
+pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
+    validate_spawn_limits(&spec, cfg!(windows))?;
+
     let start = Instant::now();
+    let stdin_payload = spec.stdin.take();
     let mut cmd = Command::new(&spec.command.program);
     cmd.args(&spec.command.prefix_args)
         .args(&spec.args)
         .current_dir(&spec.cwd)
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -82,6 +163,16 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
             spec.command.program.display()
         )
     })?;
+
+    let stdin_task = if let Some(payload) = stdin_payload {
+        let mut stdin_pipe = child.stdin.take().context("Missing stdin pipe")?;
+        Some(tokio::spawn(async move {
+            let _ = stdin_pipe.write_all(payload.as_bytes()).await;
+            let _ = stdin_pipe.shutdown().await;
+        }))
+    } else {
+        None
+    };
 
     let stdout_pipe = child.stdout.take().context("Missing stdout pipe")?;
     let stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
@@ -124,7 +215,18 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
     };
 
     if timed_out || cancelled || wait_failed {
+        if let Some(task) = stdin_task.as_ref() {
+            task.abort();
+        }
         terminate_process_tree(&mut child, pid).await;
+    }
+
+    if let Some(mut task) = stdin_task
+        && tokio::time::timeout(STDIN_DRAIN_GRACE, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
     }
 
     let stdout_bytes = stdout_task.await.unwrap_or_default();
@@ -307,6 +409,7 @@ mod tests {
             env: Vec::new(),
             timeout: Duration::ZERO,
             max_output_bytes: 1024,
+            stdin: None,
             events: None,
             cancel: None,
         })
@@ -368,6 +471,7 @@ mod tests {
             env: Vec::new(),
             timeout: Duration::from_millis(400),
             max_output_bytes: 4096,
+            stdin: None,
             events: None,
             cancel: None,
         })
@@ -418,6 +522,7 @@ mod tests {
             env: Vec::new(),
             timeout: Duration::from_secs(10),
             max_output_bytes: 4096,
+            stdin: None,
             events: None,
             cancel: None,
         })
@@ -442,11 +547,145 @@ mod tests {
             env: Vec::new(),
             timeout: Duration::from_secs(10),
             max_output_bytes: 4096,
+            stdin: None,
             events: None,
             cancel: None,
         })
         .await
         .unwrap_err();
         assert!(multiline_err.to_string().contains("multi-line"));
+    }
+
+    #[test]
+    fn validate_spawn_limits_enforces_windows_and_unix_bounds() {
+        let base_spec = |kind, arg: String| SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from("agent"),
+                prefix_args: Vec::new(),
+                resolution_kind: kind,
+            },
+            args: vec![arg],
+            cwd: PathBuf::from("."),
+            env: Vec::new(),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            stdin: None,
+            events: None,
+            cancel: None,
+        };
+
+        let win_too_long = base_spec(
+            crate::resolver::ResolutionKind::DirectBinary,
+            "a".repeat(31_000),
+        );
+        let err = validate_spawn_limits(&win_too_long, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CreateProcess"), "{err}");
+
+        let win_cmd_too_long = base_spec(
+            crate::resolver::ResolutionKind::WindowsCmdFallback,
+            "a".repeat(8_000),
+        );
+        let err = validate_spawn_limits(&win_cmd_too_long, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".cmd fallback"), "{err}");
+
+        let unix_single_too_long = base_spec(
+            crate::resolver::ResolutionKind::DirectBinary,
+            "a".repeat(121 * 1024),
+        );
+        let err = validate_spawn_limits(&unix_single_too_long, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MAX_ARG_STRLEN"), "{err}");
+
+        let unix_total_too_long = SpawnSpec {
+            args: vec!["a".repeat(105 * 1024), "b".repeat(105 * 1024)],
+            ..base_spec(crate::resolver::ResolutionKind::DirectBinary, String::new())
+        };
+        let err = validate_spawn_limits(&unix_total_too_long, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ARG_MAX"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pipes_large_stdin_without_deadlock() {
+        #[cfg(windows)]
+        let (_dir, program, args) = {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("count_lines.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\n%SystemRoot%\\System32\\find.exe /c /v \"\"\r\n",
+            )
+            .unwrap();
+            (
+                dir,
+                script.to_string_lossy().into_owned(),
+                Vec::<String>::new(),
+            )
+        };
+        #[cfg(not(windows))]
+        let (_dir, program, args) = (
+            tempfile::tempdir().unwrap(),
+            "sh".to_string(),
+            vec!["-c".to_string(), "wc -l".to_string()],
+        );
+
+        let line = format!("{}\n", "x".repeat(80));
+        let payload = line.repeat(2000);
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from(program),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(15),
+            max_output_bytes: 16 * 1024,
+            stdin: Some(payload),
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("2000"), "stdout: {}", out.stdout);
+    }
+
+    #[tokio::test]
+    async fn child_exiting_early_ignores_broken_stdin_pipe() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".into(), "echo done".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "echo done".into()]);
+
+        let payload = "x".repeat(160 * 1024);
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from(program),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 4096,
+            stdin: Some(payload),
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("done"), "stdout: {}", out.stdout);
     }
 }

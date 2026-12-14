@@ -426,10 +426,11 @@ fn find_url_secrets(input: &str, spans: &mut Vec<Range<usize>>) {
             continue;
         }
         let rest = &input[idx + 3..];
-        let Some(prefix) = WEBHOOK_PREFIXES
-            .iter()
-            .find(|p| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p))
-        else {
+        let Some(prefix) = WEBHOOK_PREFIXES.iter().find(|p| {
+            rest.as_bytes()
+                .get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p.as_bytes()))
+        }) else {
             continue;
         };
         let tail_start = idx + 3 + prefix.len();
@@ -1441,5 +1442,22 @@ mod tests {
         ] {
             assert!(!is_sensitive_file_path(safe), "expected safe path: {safe}");
         }
+    }
+
+    #[test]
+    fn url_secret_scan_handles_multibyte_utf8_at_webhook_boundaries() {
+        for safe in [
+            "https://aaaaaaaaaaaaaaaaaaaaaaaaaş_test",
+            "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaı_test",
+            "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaağ_test",
+            "https://example.com/path/üçüncü/🔐",
+        ] {
+            assert_eq!(redact_secrets(safe), safe);
+        }
+
+        assert_eq!(
+            redact_secrets("https://discordapp.com/api/webhooks/123456789/supersecrettoken"),
+            "https://discordapp.com/api/webhooks/[REDACTED]"
+        );
     }
 }

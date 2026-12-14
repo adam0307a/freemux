@@ -51,7 +51,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let export_path = crate::config::private_temp_dir("devin")?
         .join(format!("freemux-devin-{}.json", Uuid::new_v4().simple()));
     let _export_guard = TempFileGuard(export_path.clone());
-    let args = build_devin_args(&req, &export_path.to_string_lossy());
+    let (args, stdin_prompt) = build_devin_invocation(&req, &export_path.to_string_lossy());
 
     let output = run_process(SpawnSpec {
         command: resolved,
@@ -60,6 +60,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         env: Vec::new(),
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: Some(stdin_prompt),
         events: req.events.clone(),
         cancel: req.cancel.clone(),
     })
@@ -126,14 +127,12 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     })
 }
 
-/// Build `devin -p` arguments for a non-interactive local run.
-pub fn build_devin_args(req: &RunRequest, export_path: &str) -> Vec<String> {
+/// Build `devin -p` arguments and the prompt sent over `stdin`.
+pub fn build_devin_invocation(req: &RunRequest, export_path: &str) -> (Vec<String>, String) {
     let formatted_prompt =
         format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
 
     let mut args = vec![
-        "-p".to_string(),
-        formatted_prompt,
         "--permission-mode".to_string(),
         match req.permission {
             // Non-interactive mode rejects any tool call that would need confirmation.
@@ -159,7 +158,9 @@ pub fn build_devin_args(req: &RunRequest, export_path: &str) -> Vec<String> {
         args.push("--resume".to_string());
         args.push(session_id.clone());
     }
-    args
+    // Without an inline prompt after `-p`, Devin reads the prompt from piped stdin.
+    args.push("-p".to_string());
+    (args, formatted_prompt)
 }
 
 /// Read `session_id` and `agent.model_name` from a `devin --export` conversation file.
@@ -213,22 +214,22 @@ mod tests {
 
     #[test]
     fn builds_devin_args_for_all_permission_modes() {
-        let ro = build_devin_args(&sample_req(PermissionMode::ReadOnly), "C:/tmp/x.json");
-        assert_eq!(
-            &ro[..2],
-            &["-p".to_string(), "Check Cargo.toml".to_string()]
-        );
+        let (ro, stdin) =
+            build_devin_invocation(&sample_req(PermissionMode::ReadOnly), "C:/tmp/x.json");
+        assert_eq!(ro.last().map(String::as_str), Some("-p"));
+        assert!(!ro.iter().any(|a| a.contains("Check Cargo.toml")));
+        assert_eq!(stdin, "Check Cargo.toml");
         assert!(ro.windows(2).any(|w| w == ["--permission-mode", "normal"]));
         assert!(ro.windows(2).any(|w| w == ["--export", "C:/tmp/x.json"]));
         assert!(ro.windows(2).any(|w| w == ["--resume", "quill-honesty"]));
 
-        let edit = build_devin_args(&sample_req(PermissionMode::SafeEdit), "x");
+        let (edit, _) = build_devin_invocation(&sample_req(PermissionMode::SafeEdit), "x");
         assert!(
             edit.windows(2)
                 .any(|w| w == ["--permission-mode", "accept-edits"])
         );
 
-        let yolo = build_devin_args(&sample_req(PermissionMode::Yolo), "x");
+        let (yolo, _) = build_devin_invocation(&sample_req(PermissionMode::Yolo), "x");
         assert!(
             yolo.windows(2)
                 .any(|w| w == ["--permission-mode", "dangerous"])

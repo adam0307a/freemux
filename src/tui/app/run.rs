@@ -103,6 +103,7 @@ impl App {
                 files,
                 stop_on_error: pipe_cfg.stop_on_error,
                 default_worktree: self.worktree_enabled,
+                share_worktree: pipe_cfg.share_worktree,
                 default_verify: None,
                 events: Some(event_tx),
                 cancel: Some(cancel_rx),
@@ -292,6 +293,43 @@ impl App {
                     picker.finish_loading();
                 }
             }
+            RunEvent::WorktreeApplied {
+                worktree_path,
+                result,
+            } => match result {
+                Ok(msg) => {
+                    if self
+                        .diff_modal
+                        .as_ref()
+                        .is_some_and(|m| m.diff.worktree_path == worktree_path)
+                    {
+                        self.diff_modal = None;
+                    }
+                    if let Some(res) = self.result.as_mut()
+                        && res
+                            .worktree
+                            .as_ref()
+                            .is_some_and(|w| w.worktree_path == worktree_path)
+                    {
+                        res.worktree = None;
+                    }
+                    self.set_status(msg, MsgKind::Ok);
+                }
+                Err(err) => {
+                    if let Some(modal) = self.diff_modal.as_mut()
+                        && modal.diff.worktree_path == worktree_path
+                    {
+                        modal.busy = None;
+                    }
+                    self.set_status(format!("Apply failed: {err}"), MsgKind::Error);
+                }
+            },
+            RunEvent::WorktreeDiscarded { error } => match error {
+                None => self.set_status("Discarded worktree changes.", MsgKind::Warn),
+                Some(err) => {
+                    self.set_status(format!("Worktree cleanup warning: {err}"), MsgKind::Warn)
+                }
+            },
         }
     }
 
@@ -300,7 +338,7 @@ impl App {
         while let Some(idx) = self.partial_out.find('\n') {
             let line: String = self.partial_out.drain(..=idx).collect();
             if let Some(rest) = line.trim().strip_prefix("[worktree] isolated at ") {
-                let p = rest.trim();
+                let p = rest.split(" (").next().unwrap_or(rest).trim();
                 if !p.is_empty() {
                     self.last_worktree_path = Some(p.to_string());
                 }

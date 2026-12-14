@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -71,6 +71,7 @@ pub struct BackendCapabilities {
     pub session_bridge: bool,
     pub raw_session_attach: bool,
     pub quota: bool,
+    pub prompt_stdin: bool,
 }
 
 impl BackendCapabilities {
@@ -106,6 +107,9 @@ impl BackendCapabilities {
         }
         if self.safe_edit_allows_shell {
             tags.push("safe-edit+shell");
+        }
+        if self.prompt_stdin {
+            tags.push("stdin");
         }
         tags
     }
@@ -180,6 +184,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: false,
                 quota: true,
+                prompt_stdin: false,
             },
             BackendKind::Claude => BackendCapabilities {
                 streaming: true,
@@ -196,6 +201,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: true,
             },
             BackendKind::Codex => BackendCapabilities {
                 streaming: true,
@@ -212,6 +218,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: true,
             },
             BackendKind::Cline => BackendCapabilities {
                 streaming: true,
@@ -228,6 +235,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: false,
             },
             BackendKind::Deepseek => BackendCapabilities {
                 streaming: true,
@@ -244,6 +252,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: false,
                 quota: true,
+                prompt_stdin: false,
             },
             BackendKind::Copilot => BackendCapabilities {
                 streaming: true,
@@ -260,6 +269,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: false,
             },
             BackendKind::Devin => BackendCapabilities {
                 streaming: false,
@@ -276,6 +286,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: false,
                 quota: true,
+                prompt_stdin: true,
             },
             BackendKind::Kiro => BackendCapabilities {
                 streaming: true,
@@ -292,6 +303,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: false,
             },
             BackendKind::Agy => BackendCapabilities {
                 streaming: false,
@@ -308,6 +320,7 @@ impl BackendKind {
                 session_bridge: true,
                 raw_session_attach: true,
                 quota: true,
+                prompt_stdin: false,
             },
         }
     }
@@ -615,11 +628,41 @@ pub fn build_fallback_chain(primary: BackendKind, fallbacks: &[BackendKind]) -> 
     chain
 }
 
+enum ActiveWorktree<'a> {
+    Owned(worktree::WorktreeHandle),
+    Borrowed(&'a worktree::WorktreeHandle),
+}
+
+impl ActiveWorktree<'_> {
+    fn handle(&self) -> &worktree::WorktreeHandle {
+        match self {
+            Self::Owned(h) => h,
+            Self::Borrowed(h) => h,
+        }
+    }
+
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+}
+
 /// Dispatch a normalized request to the selected CLI backend, optionally inside
 /// an isolated `git worktree` and with automatic fallback on failure.
-pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
-    let wt_handle = if req.worktree {
-        let handle = worktree::create_worktree(&req.cwd)?;
+pub async fn execute_backend(req: RunRequest) -> Result<RunResult> {
+    execute_backend_with_worktree(req, None).await
+}
+
+/// Execute a normalized backend request, optionally reusing a caller-owned `WorktreeHandle`
+/// (used by shared-worktree pipeline chains).
+pub(crate) async fn execute_backend_with_worktree(
+    mut req: RunRequest,
+    borrowed_wt: Option<&worktree::WorktreeHandle>,
+) -> Result<RunResult> {
+    let active_wt = if let Some(wt) = borrowed_wt {
+        req.cwd = wt.effective_cwd();
+        Some(ActiveWorktree::Borrowed(wt))
+    } else if req.worktree {
+        let handle = worktree::create_worktree(&req.cwd).await?;
         if let Some(tx) = &req.events {
             let suffix = if handle.dirty_snapshot {
                 " (includes uncommitted changes)"
@@ -632,7 +675,7 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             )));
         }
         req.cwd = handle.effective_cwd();
-        Some(handle)
+        Some(ActiveWorktree::Owned(handle))
     } else {
         None
     };
@@ -664,6 +707,27 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             }
             if !is_backend_available(candidate) {
                 continue;
+            }
+            if !attempted.is_empty()
+                && let Some(ref active) = active_wt
+            {
+                let wt = active.handle();
+                let prev = attempted.last().copied().unwrap_or(primary);
+                if let Err(err) = worktree::reset_worktree(wt).await {
+                    if active.is_owned() {
+                        let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to reset worktree before fallback from {prev} to {candidate}"
+                        )
+                    });
+                }
+                if let Some(tx) = &req.events {
+                    let _ = tx.send(ProcessEvent::Stderr(format!(
+                        "[worktree] reset to baseline before fallback to {candidate}\n"
+                    )));
+                }
             }
             if let Some(tx) = &req.events
                 && let Some(prev) = attempted.last()
@@ -710,14 +774,20 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     let mut final_result = match (last_result, last_err) {
         (Some(res), _) => res,
         (None, Some(err)) => {
-            if let Some(ref wt) = wt_handle {
-                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+            if let Some(ref active) = active_wt
+                && active.is_owned()
+            {
+                let wt = active.handle();
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
             }
             return Err(err);
         }
         (None, None) => {
-            if let Some(ref wt) = wt_handle {
-                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+            if let Some(ref active) = active_wt
+                && active.is_owned()
+            {
+                let wt = active.handle();
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
             }
             return Err(anyhow::anyhow!(no_candidate_message(&skipped)));
         }
@@ -731,19 +801,31 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     }
 
     let cancelled = req.cancel.as_ref().is_some_and(|c| *c.borrow());
-    if let Some(ref wt) = wt_handle
+    if let Some(ref active) = active_wt
         && cancelled
     {
-        // A cancelled run's half-finished edits are never returned; drop the worktree.
-        let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
-    } else if let Some(ref wt) = wt_handle {
-        match worktree::collect_worktree_diff(wt) {
+        if active.is_owned() {
+            let wt = active.handle();
+            // A cancelled run's half-finished edits are never returned; drop the worktree.
+            let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
+        }
+    } else if let Some(ref active) = active_wt {
+        let wt = active.handle();
+        match worktree::collect_worktree_diff(wt).await {
             Ok(Some(diff)) => {
                 if let Some(tx) = &req.events {
-                    let _ = tx.send(ProcessEvent::Stdout(format!(
-                        "[worktree] diff ready: {} file(s) (+{} -{}) — press F6 to review & apply\n",
-                        diff.files_changed, diff.insertions, diff.deletions
-                    )));
+                    let msg = if active.is_owned() {
+                        format!(
+                            "[worktree] diff ready: {} file(s) (+{} -{}) — press F6 to review & apply\n",
+                            diff.files_changed, diff.insertions, diff.deletions
+                        )
+                    } else {
+                        format!(
+                            "[worktree] step diff: {} file(s) (+{} -{})\n",
+                            diff.files_changed, diff.insertions, diff.deletions
+                        )
+                    };
+                    let _ = tx.send(ProcessEvent::Stdout(msg));
                 }
                 let mut host = WorktreeVerifyHost {
                     req: &req,
@@ -762,13 +844,17 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
                 } = host;
                 final_result = result;
                 if discard {
-                    let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+                    if active.is_owned() {
+                        let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
+                    }
                 } else {
                     final_result.worktree = Some(diff);
                 }
             }
             Ok(None) => {
-                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+                if active.is_owned() {
+                    let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir).await;
+                }
             }
             Err(e) => {
                 if let Some(tx) = &req.events {
@@ -972,7 +1058,7 @@ impl VerifyRetryHost for WorktreeVerifyHost<'_> {
             return false;
         }
         // The worktree changed: refresh the diff so what gets reviewed is what is really there.
-        match worktree::collect_worktree_diff(self.wt) {
+        match worktree::collect_worktree_diff(self.wt).await {
             Ok(Some(diff)) => self.diff = diff,
             Ok(None) => {
                 self.discard = true;
@@ -1346,6 +1432,26 @@ mod tests {
         assert_eq!(val["file_attach"], "images_native");
         assert_eq!(val["session_resume"], false);
         assert_eq!(val["raw_session_attach"], true);
+        assert_eq!(val["prompt_stdin"], true);
+
+        // Only claude/codex/devin stream the prompt via stdin; the capability
+        // matrix, its `stdin` summary tag, and serialized form must agree.
+        for &backend in BackendKind::all() {
+            let caps = backend.capabilities();
+            let streams_stdin = matches!(
+                backend,
+                BackendKind::Claude | BackendKind::Codex | BackendKind::Devin
+            );
+            assert_eq!(caps.prompt_stdin, streams_stdin, "{backend}");
+            assert_eq!(
+                caps.summary_tags().contains(&"stdin"),
+                streams_stdin,
+                "{backend} tags: {:?}",
+                caps.summary_tags()
+            );
+            let serialized = serde_json::to_value(caps).unwrap();
+            assert_eq!(serialized["prompt_stdin"], streams_stdin, "{backend}");
+        }
         assert!(BackendKind::Cline.capabilities().safe_edit_allows_shell);
         assert!(BackendKind::Deepseek.capabilities().safe_edit_allows_shell);
         assert!(!BackendKind::Opencode.capabilities().safe_edit_allows_shell);

@@ -19,10 +19,8 @@ pub struct ParsedCodexOutput {
     pub error: Option<String>,
 }
 
-pub async fn run(req: RunRequest) -> Result<RunResult> {
-    let resolved = resolve_cli(BackendKind::Codex.binary_candidates())
-        .ok_or_else(|| anyhow!("CLI for backend 'codex' not found on PATH"))?;
-
+/// Build CLI args for `codex exec --json -` plus the prompt sent on `stdin`.
+pub fn build_codex_invocation(req: &RunRequest) -> (Vec<String>, String) {
     let (image_files, other_files): (Vec<String>, Vec<String>) =
         req.files.iter().cloned().partition(|f| is_image_path(f));
     let formatted_prompt =
@@ -51,7 +49,15 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     }
     args.push("--json".to_string());
     args.push("--skip-git-repo-check".to_string());
-    args.push(formatted_prompt);
+    args.push("-".to_string());
+    (args, formatted_prompt)
+}
+
+pub async fn run(req: RunRequest) -> Result<RunResult> {
+    let resolved = resolve_cli(BackendKind::Codex.binary_candidates())
+        .ok_or_else(|| anyhow!("CLI for backend 'codex' not found on PATH"))?;
+
+    let (args, stdin_prompt) = build_codex_invocation(&req);
 
     let output = run_process(SpawnSpec {
         command: resolved,
@@ -60,6 +66,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         env: Vec::new(),
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: Some(stdin_prompt),
         events: req.events.clone(),
         cancel: req.cancel.clone(),
     })
@@ -169,7 +176,43 @@ pub fn parse_codex_jsonl(stdout: &str) -> ParsedCodexOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    #[test]
+    fn builds_codex_invocation_using_stdin_dash() {
+        let req = RunRequest {
+            backend: BackendKind::Codex,
+            agent_name: None,
+            system_prompt: None,
+            prompt: "Audit lib.rs".to_string(),
+            cwd: PathBuf::from("E:/freemux"),
+            model: Some("gpt-5".to_string()),
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::SafeEdit,
+            files: vec!["shot.png".to_string(), "src/lib.rs".to_string()],
+            session_id: None,
+            timeout_sec: 60,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            verify_retries: 0,
+            events: None,
+            cancel: None,
+            questions: None,
+        };
+        let (args, stdin) = build_codex_invocation(&req);
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+        assert!(args.windows(2).any(|w| w == ["-i", "shot.png"]));
+        assert!(args.contains(&"--full-auto".to_string()));
+        assert!(!args.iter().any(|a| a.contains("Audit lib.rs")));
+        assert!(stdin.contains("Audit lib.rs"));
+        assert!(stdin.contains("src/lib.rs"));
+        assert!(!stdin.contains("shot.png"));
+    }
 
     #[test]
     fn parses_codex_thread_and_agent_message() {

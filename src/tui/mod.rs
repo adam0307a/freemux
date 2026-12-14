@@ -9,6 +9,7 @@ mod text;
 mod theme;
 mod transparency;
 mod ui;
+mod wallpaper;
 
 use std::io;
 use std::path::PathBuf;
@@ -46,17 +47,24 @@ pub struct StartupAttach {
 }
 
 /// Run the interactive terminal UI until the user quits.
-pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Result<()> {
+pub async fn run(
+    cfg: AppConfig,
+    startup_attach: Option<StartupAttach>,
+    startup_wallpaper: Option<String>,
+) -> Result<()> {
+    let tui_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            LeaveAlternateScreen,
-            DisableMouseCapture,
-            DisableBracketedPaste
-        );
-        previous_hook(info);
+        if std::thread::current().id() == tui_thread {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste
+            );
+            previous_hook(info);
+        }
     }));
 
     enable_raw_mode().context("Failed to enable raw mode")?;
@@ -106,6 +114,7 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
     if let Some(attach) = startup_attach {
         app.apply_startup_attach(attach);
     }
+    app.apply_startup_wallpaper(startup_wallpaper.as_deref());
 
     let result = event_loop(&mut terminal, &mut app, &mut term_rx, &mut run_rx).await;
 

@@ -13,6 +13,7 @@ use backends::draw_backends;
 use history::draw_history;
 use modals::{
     draw_diff_modal, draw_question_panel, draw_session_picker, draw_skill_modal, draw_theme_modal,
+    draw_wallpaper_modal,
 };
 use roles::{draw_import_modal, draw_role_editor, draw_roles, draw_template_picker};
 pub(crate) use run::TIPS;
@@ -32,6 +33,7 @@ pub(in crate::tui::ui) use ratatui::widgets::{
 pub(in crate::tui::ui) use super::activity::ActivityKind;
 pub(in crate::tui::ui) use super::app::{
     App, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
+    WallpaperFocus,
 };
 pub(in crate::tui::ui) use super::mascot;
 pub(in crate::tui::ui) use super::project::project_of;
@@ -84,6 +86,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_tabs(frame, rows[1], app);
     if app.theme_modal.is_some() {
         draw_theme_modal(frame, rows[2], app);
+    } else if app.wallpaper_modal.is_some() {
+        draw_wallpaper_modal(frame, rows[2], app);
     } else if app.skill_modal.is_some() {
         draw_skill_modal(frame, rows[2], app);
     } else if app.diff_modal.is_some() {
@@ -121,7 +125,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.mascot
             .render(frame.buffer_mut(), rows[2], working, mascot_palette());
     }
-    if app.transparency > 0 {
+    if app.transparency > 0 || app.wallpaper.is_active() {
         let buf = frame.buffer_mut();
         crate::tui::transparency::clear_background(buf, area, th().bg_canvas);
         // Only the bars: popups also use the surface colour and stay solid.
@@ -191,28 +195,40 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "no config (defaults)".to_string());
+    let wp_badge = if app.wallpaper.is_active() {
+        format!("▣ bg {}%  ", app.wallpaper.opacity)
+    } else {
+        String::new()
+    };
     let theme_badge = format!("◇ {}  ", app.theme.display_name());
     let badge = format!("● {ready_count}/{total_count} CLIs  ");
-    let cfg_budget = (cols[1].width as usize)
-        .saturating_sub(theme_badge.chars().count() + badge.chars().count() + 1);
-    let right_line = Line::from(vec![
-        Span::styled(
-            theme_badge,
-            Style::default().fg(th().accent_cyan).bg(th().bg_surface),
-        ),
-        Span::styled(
-            badge,
-            Style::default()
-                .fg(if ready_count > 0 { th().ok } else { th().warn })
-                .bg(th().bg_surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            truncate_end(&cfg, cfg_budget),
-            Style::default().fg(th().dim).bg(th().bg_surface),
-        ),
-        Span::styled(" ", Style::default().bg(th().bg_surface)),
-    ]);
+    let cfg_budget = (cols[1].width as usize).saturating_sub(
+        wp_badge.chars().count() + theme_badge.chars().count() + badge.chars().count() + 1,
+    );
+    let mut right_spans = Vec::with_capacity(5);
+    if !wp_badge.is_empty() {
+        right_spans.push(Span::styled(
+            wp_badge,
+            Style::default().fg(th().accent_alt).bg(th().bg_surface),
+        ));
+    }
+    right_spans.push(Span::styled(
+        theme_badge,
+        Style::default().fg(th().accent_cyan).bg(th().bg_surface),
+    ));
+    right_spans.push(Span::styled(
+        badge,
+        Style::default()
+            .fg(if ready_count > 0 { th().ok } else { th().warn })
+            .bg(th().bg_surface)
+            .add_modifier(Modifier::BOLD),
+    ));
+    right_spans.push(Span::styled(
+        truncate_end(&cfg, cfg_budget),
+        Style::default().fg(th().dim).bg(th().bg_surface),
+    ));
+    right_spans.push(Span::styled(" ", Style::default().bg(th().bg_surface)));
+    let right_line = Line::from(right_spans);
     frame.render_widget(
         Paragraph::new(right_line)
             .alignment(Alignment::Right)
@@ -310,6 +326,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("Enter", "apply & save"),
             ("Esc", "cancel & revert"),
         ]
+    } else if app.wallpaper_modal.is_some() {
+        &[
+            ("Tab", "section"),
+            ("↑↓", "gallery"),
+            ("←→", "opacity/fit"),
+            ("Ctrl+D", "desktop"),
+            ("x", "clear"),
+            ("Enter", "save"),
+            ("Esc", "revert"),
+        ]
     } else if app.skill_modal.is_some() {
         &[
             ("↑↓", "select"),
@@ -349,6 +375,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("Enter", "use backend"),
                 ("Ctrl+G", "IDE session"),
                 ("F7", "theme"),
+                ("F12", "wallpaper"),
                 ("F1-F4", "tabs"),
                 ("q", "quit"),
             ],
@@ -391,6 +418,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("d", "delete"),
                         ("Ctrl+G", "session"),
                         ("F7", "theme"),
+                        ("F12", "wallpaper"),
                         ("q", "quit"),
                     ]
                 }
@@ -449,6 +477,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("F8", "thinking"),
                         ("F9", "mascot"),
                         ("F7", "theme"),
+                        ("F12", "wallpaper"),
                     ]
                 } else {
                     &[
@@ -457,6 +486,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Ctrl+G", "session"),
                         ("Ctrl+N", "new thread"),
                         ("F7", "theme"),
+                        ("F12", "wallpaper"),
                         ("Ctrl+R", "run"),
                         ("Ctrl+Q", "quit"),
                     ]
@@ -469,6 +499,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("w", "export .md"),
                 ("Ctrl+G", "session"),
                 ("F7", "theme"),
+                ("F12", "wallpaper"),
                 ("q", "quit"),
             ],
         }

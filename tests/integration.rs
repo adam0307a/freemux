@@ -106,6 +106,13 @@ fn doctor_json_reports_all_ten_backends_with_capabilities() {
     assert_eq!(opencode["capabilities"]["questions"], true);
     assert_eq!(opencode["capabilities"]["session_resume"], true);
     assert_eq!(opencode["capabilities"]["file_attach"], "native");
+    assert_eq!(opencode["capabilities"]["prompt_stdin"], false);
+
+    let claude = backends
+        .iter()
+        .find(|b| b["backend"] == "claude")
+        .expect("claude backend entry");
+    assert_eq!(claude["capabilities"]["prompt_stdin"], true);
 
     let codex = backends
         .iter()
@@ -603,6 +610,93 @@ fn cli_run_fallback_chain_recovers_from_primary_failure() {
 }
 
 #[test]
+fn cli_run_fallback_resets_worktree_before_retry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    git_ok(&repo, &["init"]);
+    git_ok(&repo, &["config", "user.name", "Test User"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(repo.join("base.txt"), "base\n").expect("write base.txt");
+    git_ok(&repo, &["add", "base.txt"]);
+    git_ok(&repo, &["commit", "-m", "init"]);
+
+    // Local dirty edit that should be preserved in the baseline when resetting for fallback.
+    std::fs::write(repo.join("base.txt"), "base\nlocal-dirty\n").expect("dirty base.txt");
+
+    // Primary writes partial tracked + untracked edits, then fails.
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\n>> base.txt echo partial-from-primary\n> primary_leftover.txt echo leftover\n>&2 echo primary crashed\nexit /b 1\n",
+        "#!/bin/sh\nprintf 'partial-from-primary\\n' >> base.txt\nprintf 'leftover\\n' > primary_leftover.txt\necho 'primary crashed' >&2\nexit 1\n",
+    );
+    // Fallback should see a reset worktree without primary's partial edits or leftover files.
+    write_mock_cli(
+        &mock_dir,
+        "kilo",
+        "@echo off\n>> base.txt echo fallback-edit\n> fallback_file.txt echo clean-fallback\necho {\"type\":\"text\",\"sessionID\":\"kilo-wt-1\",\"part\":{\"text\":\"fallback-wt-ok\"}}\n",
+        "#!/bin/sh\nprintf 'fallback-edit\\n' >> base.txt\nprintf 'clean-fallback\\n' > fallback_file.txt\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"kilo-wt-1\",\"part\":{\"text\":\"fallback-wt-ok\"}}'\n",
+    );
+
+    let cfg = write_config(
+        tmp.path(),
+        "[defaults]\nwrite_tests = false\n\n[quota]\nenabled = false\n",
+    );
+
+    let out = Command::new(freemux_bin())
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .args([
+            "--backend",
+            "opencode",
+            "--fallback",
+            "kilo",
+            "--permission",
+            "safe-edit",
+            "--cwd",
+        ])
+        .arg(&repo)
+        .args(["--worktree", "--json", "apply fallback edit"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .output()
+        .expect("run freemux fallback worktree");
+
+    assert!(
+        out.status.success(),
+        "freemux run --fallback --worktree failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("parse JSON");
+    assert_eq!(json["status"], "success");
+    assert_eq!(json["backend"], "kilo");
+    assert_eq!(json["fallback_from"], "opencode");
+
+    let diff = json["worktree"]["diff"].as_str().expect("worktree diff");
+    assert!(diff.contains("+fallback-edit"), "{diff}");
+    assert!(diff.contains("fallback_file.txt"), "{diff}");
+    assert!(!diff.contains("partial-from-primary"), "{diff}");
+    assert!(!diff.contains("primary_leftover.txt"), "{diff}");
+    assert!(!diff.contains("+local-dirty"), "{diff}");
+
+    if let Some(wt_path) = json["worktree"]["worktree_path"].as_str() {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", wt_path])
+            .output();
+        let _ = std::fs::remove_dir_all(wt_path);
+    }
+}
+
+#[test]
 fn cli_chain_and_parallel_execute_mock_backends_end_to_end() {
     let tmp = TempDir::new().expect("tempdir");
     let mock_dir = tmp.path().join("bin");
@@ -934,4 +1028,284 @@ fn mcp_serve_rejects_oversized_line_and_continues_serving() {
     drop(stdin);
     let status = child.wait().expect("wait for freemux serve");
     assert!(status.success(), "freemux serve exited with {status:?}");
+}
+
+#[test]
+fn cli_run_streams_large_prompt_via_stdin_on_codex() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    write_mock_cli(
+        &mock_dir,
+        "codex",
+        "@echo off\nfor /f %%A in ('%SystemRoot%\\System32\\find.exe /c /v \"\"') do set LINES=%%A\necho {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"stdin-lines=%LINES%\"}}\n",
+        "#!/bin/sh\nLINES=$(wc -l | tr -d ' ')\nprintf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"stdin-lines=%s\"}}\\n' \"$LINES\"\n",
+    );
+
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+    let mut child = Command::new(freemux_bin())
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux serve");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    let _init = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+
+    // 600 lines x 81 bytes = ~48.6 KB (exceeds Windows CreateProcess 32,767-char limit).
+    let line = format!("{}\n", "x".repeat(80));
+    let huge_prompt = line.repeat(600);
+    let resp = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "codex",
+                    "prompt": huge_prompt,
+                    "cwd": work_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["result"],
+        "stdin-lines=600"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "freemux serve exited with {status:?}");
+}
+
+#[test]
+fn cli_chain_shared_worktree_carries_over_edits_and_preserves_prior_step_on_fallback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    git_ok(&repo, &["init"]);
+    git_ok(&repo, &["config", "user.name", "Test User"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("base.txt"), "base\n").expect("write base.txt");
+    git_ok(&repo, &["add", "base.txt"]);
+    git_ok(&repo, &["commit", "-m", "init"]);
+
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\n>> base.txt echo step1-line\n> step1.txt echo step1-init\necho {\"type\":\"text\",\"sessionID\":\"oc-wt-1\",\"part\":{\"text\":\"opencode-step1-done\"}}\n",
+        "#!/bin/sh\nprintf 'step1-line\\n' >> base.txt\nprintf 'step1-init\\n' > step1.txt\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"oc-wt-1\",\"part\":{\"text\":\"opencode-step1-done\"}}'\n",
+    );
+    write_mock_cli(
+        &mock_dir,
+        "kilo",
+        "@echo off\n>> base.txt echo kilo-garbage\n> kilo_leftover.txt echo leftover\n>&2 echo kilo crashed\nexit /b 1\n",
+        "#!/bin/sh\nprintf 'kilo-garbage\\n' >> base.txt\nprintf 'leftover\\n' > kilo_leftover.txt\necho 'kilo crashed' >&2\nexit 1\n",
+    );
+    write_mock_cli(
+        &mock_dir,
+        "claude",
+        "@echo off\nif not exist step1.txt exit /b 2\nif exist kilo_leftover.txt exit /b 3\n>> step1.txt echo step2-line\n> step2.txt echo created-by-step2\necho {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"claude-step2-done\",\"session_id\":\"cld-wt-2\"}\n",
+        "#!/bin/sh\n[ -f step1.txt ] || exit 2\n[ ! -e kilo_leftover.txt ] || exit 3\nprintf 'step2-line\\n' >> step1.txt\nprintf 'created-by-step2\\n' > step2.txt\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"claude-step2-done\",\"session_id\":\"cld-wt-2\"}'\n",
+    );
+
+    let cfg = write_config(
+        tmp.path(),
+        r#"
+[defaults]
+write_tests = false
+
+[quota]
+enabled = false
+
+[pipelines.implement-and-polish]
+[[pipelines.implement-and-polish.steps]]
+name = "step1"
+backend = "opencode"
+permission = "safe-edit"
+worktree = true
+
+[[pipelines.implement-and-polish.steps]]
+name = "step2"
+backend = "kilo"
+fallback = ["claude"]
+permission = "safe-edit"
+worktree = true
+"#,
+    );
+
+    let out = Command::new(freemux_bin())
+        .args(["chain", "--config"])
+        .arg(&cfg)
+        .args(["--pipeline", "implement-and-polish", "--cwd"])
+        .arg(&repo)
+        .args(["--json", "do two-step edit"])
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .output()
+        .expect("run freemux chain");
+
+    assert!(
+        out.status.success(),
+        "freemux chain failed (code {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("parse chain JSON");
+    assert_eq!(json["status"], "success");
+    let steps = json["steps"].as_array().expect("steps array");
+    assert_eq!(steps.len(), 2);
+
+    let step1_diff = steps[0]["worktree"]["diff"].as_str().expect("step1 diff");
+    assert!(step1_diff.contains("+step1-line"), "{step1_diff}");
+    assert!(step1_diff.contains("step1.txt"), "{step1_diff}");
+
+    assert_eq!(steps[1]["backend"], "claude");
+    assert_eq!(steps[1]["fallback_from"], "kilo");
+    let step2_diff = steps[1]["worktree"]["diff"].as_str().expect("step2 diff");
+    assert!(step2_diff.contains("+step2-line"), "{step2_diff}");
+    assert!(step2_diff.contains("step2.txt"), "{step2_diff}");
+    assert!(!step2_diff.contains("kilo-garbage"), "{step2_diff}");
+    assert!(!step2_diff.contains("kilo_leftover.txt"), "{step2_diff}");
+    assert!(!step2_diff.contains("+step1-line"), "{step2_diff}");
+
+    let cumulative = json["worktree"]["diff"]
+        .as_str()
+        .expect("cumulative worktree diff");
+    assert!(cumulative.contains("+step1-line"), "{cumulative}");
+    assert!(cumulative.contains("step1.txt"), "{cumulative}");
+    assert!(cumulative.contains("+step2-line"), "{cumulative}");
+    assert!(cumulative.contains("step2.txt"), "{cumulative}");
+    assert!(!cumulative.contains("kilo-garbage"), "{cumulative}");
+    assert!(!cumulative.contains("kilo_leftover.txt"), "{cumulative}");
+
+    let wt0 = steps[0]["worktree"]["worktree_path"].as_str().unwrap();
+    let wt1 = steps[1]["worktree"]["worktree_path"].as_str().unwrap();
+    let wtc = json["worktree"]["worktree_path"].as_str().unwrap();
+    assert_eq!(wt0, wtc);
+    assert_eq!(wt1, wtc);
+
+    assert!(!repo.join("step1.txt").exists());
+    assert!(!repo.join("step2.txt").exists());
+
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "remove", "--force", wtc])
+        .output();
+    let _ = std::fs::remove_dir_all(wtc);
+}
+
+#[test]
+fn mcp_serve_supports_notifications_cancelled_and_validates_jsonrpc() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mock_dir = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\n%SystemRoot%\\System32\\PING.EXE -n 30 127.0.0.1 >nul\necho {\"type\":\"text\",\"part\":{\"text\":\"slow-finished\"}}\n",
+        "#!/bin/sh\nsleep 30\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"slow-finished\"}}'\n",
+    );
+
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+    let mut child = Command::new(freemux_bin())
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux serve");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+
+    // Missing `jsonrpc: "2.0"` returns -32600 Invalid Request.
+    let invalid_env = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "id": 1, "method": "ping" }),
+    );
+    assert_eq!(invalid_env["id"], 1);
+    assert_eq!(invalid_env["error"]["code"], -32600);
+
+    // Start a slow request (id: 2), cancel it via `notifications/cancelled`, then ping (id: 3).
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_agent",
+                "arguments": {
+                    "backend": "opencode",
+                    "prompt": "slow task",
+                    "cwd": work_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2, "reason": "user cancelled" }
+        }),
+    );
+
+    let ping = send_and_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+    );
+    assert_eq!(ping["id"], 3);
+    assert_eq!(ping["result"], json!({}));
+
+    let started_drop = std::time::Instant::now();
+    drop(stdin);
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "freemux serve exited with {status:?}");
+    assert!(
+        started_drop.elapsed() < std::time::Duration::from_secs(8),
+        "server waited too long for cancelled child: {:?}",
+        started_drop.elapsed()
+    );
 }

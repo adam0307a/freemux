@@ -19,24 +19,24 @@ pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(header_block, rows[0]);
 
     if header_inner.height >= 2 {
-        let info_lines = vec![
+        let actions_line = if let Some(busy_msg) = modal.busy {
             Line::from(vec![
-                Span::styled(" Changes: ", Style::default().fg(th().dim)),
+                Span::styled(" Status: ", Style::default().fg(th().dim)),
                 Span::styled(
-                    format!("{} file(s) ", modal.diff.files_changed),
-                    Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+                    format!(" {busy_msg} "),
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().warn)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("+{} ", modal.diff.insertions),
-                    Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("-{} ", modal.diff.deletions),
-                    Style::default().fg(th().err).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  Repo: ", Style::default().fg(th().dim)),
-                Span::raw(modal.diff.repo_root.clone()),
-            ]),
+                Span::raw("  "),
+                Span::styled(" [↑/↓] Scroll ", Style::default().fg(th().dim)),
+                Span::raw("  "),
+                Span::styled(" [c] Copy path ", Style::default().fg(th().accent)),
+                Span::raw("  "),
+                Span::styled(" [o] Open folder ", Style::default().fg(th().accent)),
+            ])
+        } else {
             Line::from(vec![
                 Span::styled(" Actions: ", Style::default().fg(th().dim)),
                 Span::styled(
@@ -71,7 +71,27 @@ pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 ),
                 Span::raw("  "),
                 Span::styled(" [Esc] Close ", Style::default().fg(th().dim)),
+            ])
+        };
+        let info_lines = vec![
+            Line::from(vec![
+                Span::styled(" Changes: ", Style::default().fg(th().dim)),
+                Span::styled(
+                    format!("{} file(s) ", modal.diff.files_changed),
+                    Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("+{} ", modal.diff.insertions),
+                    Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("-{} ", modal.diff.deletions),
+                    Style::default().fg(th().err).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  Repo: ", Style::default().fg(th().dim)),
+                Span::raw(modal.diff.repo_root.clone()),
             ]),
+            actions_line,
         ];
         frame.render_widget(Paragraph::new(info_lines), header_inner);
     }
@@ -1078,4 +1098,280 @@ pub(super) fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         modal.preview_focus,
     );
     register_selectable(app, preview_inner);
+}
+
+pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(modal) = app.wallpaper_modal.as_mut() else {
+        return;
+    };
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().border_focus))
+        .style(Style::default().bg(th().bg_canvas))
+        .title(Span::styled(
+            " Wallpaper (F12 / Ctrl+B) — Background Image Settings ",
+            Style::default()
+                .fg(th().accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = outer.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(outer, area);
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(5)]).split(inner);
+    let in_wt = std::env::var_os("WT_SESSION").is_some();
+    let active_name = modal.draft.display_name();
+    let bar = Line::from(vec![
+        Span::styled(" Active: ", Style::default().fg(th().dim)),
+        Span::styled(
+            active_name,
+            Style::default()
+                .fg(if modal.draft.is_active() {
+                    th().ok
+                } else {
+                    th().text_muted
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
+        Span::styled(
+            format!("{}% opacity", modal.draft.opacity),
+            Style::default().fg(th().accent_alt),
+        ),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
+        Span::styled(
+            modal.draft.stretch.label(),
+            Style::default().fg(th().accent_cyan),
+        ),
+        if in_wt {
+            Span::styled(
+                "  ·  Windows Terminal live sync",
+                Style::default().fg(th().ok),
+            )
+        } else {
+            Span::styled(
+                "  ·  WT_SESSION not set (saves pref & clears TUI bg)",
+                Style::default().fg(th().text_muted),
+            )
+        },
+    ]);
+    frame.render_widget(Paragraph::new(bar), rows[0]);
+
+    let cols =
+        Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)]).split(rows[1]);
+
+    let left_focused = modal.focus != WallpaperFocus::Gallery;
+    let left_block = panel_block(" Image & Fit (Tab to switch) ", left_focused);
+    let left_inner = left_block.inner(cols[0]);
+    frame.render_widget(left_block, cols[0]);
+
+    if left_inner.width > 8 && left_inner.height >= 6 {
+        let form_rows = Layout::vertical([
+            Constraint::Length(1), // Path
+            Constraint::Length(1), // Spacer
+            Constraint::Length(1), // Opacity
+            Constraint::Length(1), // Stretch
+            Constraint::Length(1), // Spacer
+            Constraint::Length(2), // Hints
+            Constraint::Min(1),    // Error / help
+        ])
+        .split(left_inner);
+
+        render_text_row(
+            frame,
+            form_rows[0],
+            "Image Path",
+            &modal.path_input,
+            modal.focus == WallpaperFocus::Path,
+            Some("Paste/drop path, 'desktop', or empty to clear"),
+        );
+
+        let opacity_focused = modal.focus == WallpaperFocus::Opacity;
+        let filled = ((modal.draft.opacity as usize).min(100) + 5) / 10;
+        let bar_str = format!(
+            "{}{}",
+            "█".repeat(filled),
+            "░".repeat(10usize.saturating_sub(filled))
+        );
+        let opacity_line = Line::from(vec![
+            Span::styled(
+                format!("{:<LABEL_W$}", "Opacity"),
+                label_style(opacity_focused),
+            ),
+            Span::styled(format!("[{bar_str}] "), Style::default().fg(th().accent)),
+            Span::styled(
+                format!("{:>3}%", modal.draft.opacity),
+                value_style(opacity_focused).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  (←/→ ±5%)", Style::default().fg(th().dim)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(opacity_line).style(row_style(opacity_focused)),
+            form_rows[2],
+        );
+
+        let stretch_focused = modal.focus == WallpaperFocus::Stretch;
+        let stretch_line = Line::from(vec![
+            Span::styled(
+                format!("{:<LABEL_W$}", "Stretch Mode"),
+                label_style(stretch_focused),
+            ),
+            Span::styled(
+                format!("◀ {} ▶", modal.draft.stretch.label()),
+                value_style(stretch_focused).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  (←/→ cycle)", Style::default().fg(th().dim)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(stretch_line).style(row_style(stretch_focused)),
+            form_rows[3],
+        );
+
+        let hints = vec![
+            Line::from(vec![
+                Span::styled(
+                    " Ctrl+D / d ",
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().accent_cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " Desktop Wallpaper   ",
+                    Style::default().fg(th().text_muted),
+                ),
+                Span::styled(
+                    " x ",
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().warn)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Clear", Style::default().fg(th().text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    " Enter ",
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().ok)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" apply & save   ", Style::default().fg(th().text_muted)),
+                Span::styled(
+                    " Esc ",
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().accent_alt)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" revert", Style::default().fg(th().text_muted)),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(hints), form_rows[5]);
+
+        let footer_msg = if let Some(err) = &modal.error {
+            Line::from(vec![
+                Span::styled(
+                    " Error: ",
+                    Style::default().fg(th().err).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(err.clone(), Style::default().fg(th().err)),
+            ])
+        } else {
+            Line::from(Span::styled(
+                " Supported: .png, .jpg, .jpeg, .webp, .gif, .bmp",
+                Style::default().fg(th().dim),
+            ))
+        };
+        frame.render_widget(
+            Paragraph::new(footer_msg).wrap(Wrap { trim: true }),
+            form_rows[6],
+        );
+    }
+
+    let gallery_focused = modal.focus == WallpaperFocus::Gallery;
+    let gallery_block = panel_block(
+        format!(
+            " Quick Pick ({}) — Pictures / Desktop / Downloads / Cwd ",
+            modal.candidates.len()
+        ),
+        gallery_focused,
+    );
+    let gallery_inner = gallery_block.inner(cols[1]);
+    frame.render_widget(gallery_block, cols[1]);
+
+    if gallery_inner.width > 4 && gallery_inner.height > 0 {
+        if modal.candidates.is_empty() {
+            frame.render_widget(
+                Paragraph::new(
+                    "No image files found in standard folders.\nPaste or drag-and-drop an image path on the left, or press Ctrl+D for Windows Desktop wallpaper.",
+                )
+                .style(Style::default().fg(th().text_muted))
+                .wrap(Wrap { trim: true }),
+                gallery_inner,
+            );
+        } else {
+            let visible = gallery_inner.height as usize;
+            if modal.selected < modal.scroll {
+                modal.scroll = modal.selected;
+            } else if modal.selected >= modal.scroll + visible {
+                modal.scroll = modal.selected + 1 - visible;
+            }
+            let w = gallery_inner.width as usize;
+            let list_lines: Vec<Line> = modal
+                .candidates
+                .iter()
+                .enumerate()
+                .skip(modal.scroll)
+                .take(visible)
+                .map(|(i, path)| {
+                    let selected = i == modal.selected;
+                    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+                    let parent = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let pointer = if selected { "▸ " } else { "  " };
+                    let bg_style = if selected {
+                        Style::default().bg(th().select_bg)
+                    } else {
+                        Style::default().bg(th().bg_canvas)
+                    };
+                    let folder_w = if parent.is_empty() {
+                        0
+                    } else {
+                        parent.chars().count().min(14) + 2
+                    };
+                    let name_w = w.saturating_sub(2 + folder_w + 1);
+                    let mut spans = vec![
+                        Span::styled(
+                            pointer,
+                            bg_style.fg(th().accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<name_w$}", truncate_end(file_name, name_w)),
+                            bg_style
+                                .fg(if selected { th().text } else { th().text_muted })
+                                .add_modifier(bold_if(selected)),
+                        ),
+                    ];
+                    if !parent.is_empty() {
+                        spans.push(Span::styled(
+                            format!(" {}", truncate_end(parent, 14)),
+                            bg_style.fg(th().dim),
+                        ));
+                    }
+                    Line::from(spans)
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(list_lines), gallery_inner);
+        }
+    }
 }

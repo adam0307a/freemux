@@ -57,6 +57,10 @@ pub(in crate::tui::app) use super::activity::{
 pub(in crate::tui::app) use super::question::{QuestionOutcome, QuestionPanel};
 pub(in crate::tui::app) use super::text::{TextArea, TextInput};
 pub(in crate::tui::app) use super::theme::ThemeKind;
+pub(in crate::tui::app) use super::transparency::Outcome;
+#[cfg(test)]
+pub(in crate::tui::app) use super::wallpaper::StretchMode;
+pub(in crate::tui::app) use super::wallpaper::{self, WallpaperConfig};
 pub(in crate::tui::app) use crate::question::{QuestionAsk, QuestionReply, QuestionSink};
 
 pub(in crate::tui::app) const MAX_ACTIVITY_LINES: usize = 1000;
@@ -386,6 +390,44 @@ impl ImportModal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperFocus {
+    Path,
+    Opacity,
+    Stretch,
+    Gallery,
+}
+
+impl WallpaperFocus {
+    pub fn cycle(self, forward: bool, has_gallery: bool) -> Self {
+        let stops: &[WallpaperFocus] = if has_gallery {
+            &[Self::Path, Self::Opacity, Self::Stretch, Self::Gallery]
+        } else {
+            &[Self::Path, Self::Opacity, Self::Stretch]
+        };
+        let idx = stops.iter().position(|f| *f == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % stops.len()
+        } else {
+            (idx + stops.len() - 1) % stops.len()
+        };
+        stops[next]
+    }
+}
+
+/// Terminal background wallpaper configurator (`F12` / `Ctrl+B`).
+#[derive(Debug, Clone)]
+pub struct WallpaperModal {
+    pub original: WallpaperConfig,
+    pub draft: WallpaperConfig,
+    pub path_input: TextInput,
+    pub focus: WallpaperFocus,
+    pub candidates: Vec<PathBuf>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunFocus {
     Field(FieldId),
     Activity,
@@ -491,6 +533,15 @@ pub enum RunEvent {
     QuotaUpdated(BackendKind, crate::quota::QuotaStatus),
     /// The running agent asked the user a question and waits for the answer.
     Question(QuestionAsk),
+    /// Async `apply_worktree_changes` completed for `worktree_path`.
+    WorktreeApplied {
+        worktree_path: String,
+        result: Result<String, String>,
+    },
+    /// Async `remove_worktree` completed.
+    WorktreeDiscarded {
+        error: Option<String>,
+    },
 }
 
 /// Which Run-tab input owns the active `@` file picker popup.
@@ -912,6 +963,7 @@ impl SessionPicker {
 pub struct DiffModal {
     pub diff: WorktreeDiff,
     pub scroll: usize,
+    pub busy: Option<&'static str>,
 }
 
 /// Snapshot of the terminal character cells from the last rendered frame.
@@ -1062,6 +1114,9 @@ pub struct App {
     pub theme: ThemeKind,
     /// See-through background level, 0 (solid) to 100.
     pub transparency: u8,
+    /// Native terminal background wallpaper config.
+    pub wallpaper: WallpaperConfig,
+    pub wallpaper_modal: Option<WallpaperModal>,
     pub show_thinking: bool,
     pub should_quit: bool,
     pub tick: usize,
@@ -1196,6 +1251,12 @@ impl App {
             } else {
                 super::transparency::load_saved()
             },
+            wallpaper: if cfg!(test) {
+                WallpaperConfig::default()
+            } else {
+                super::wallpaper::load_saved()
+            },
+            wallpaper_modal: None,
             show_thinking: true,
             should_quit: false,
             tick: 0,
@@ -1405,6 +1466,35 @@ impl App {
         }
         self.tab = Tab::Run;
         self.run_focus = RunFocus::Field(FieldId::Prompt);
+    }
+
+    /// Apply `--wallpaper` CLI override or re-apply saved wallpaper on startup.
+    pub fn apply_startup_wallpaper(&mut self, cli_override: Option<&str>) {
+        if let Some(raw) = cli_override {
+            match wallpaper::resolve_wallpaper_input(raw, &self.effective_cwd()) {
+                Ok(resolved) => {
+                    self.wallpaper.path = resolved;
+                    let outcome = if cfg!(test) {
+                        super::transparency::Outcome::Manual
+                    } else {
+                        wallpaper::save(&self.wallpaper);
+                        wallpaper::apply(&self.wallpaper)
+                    };
+                    let msg = wallpaper::status_from_outcome(&self.wallpaper, &outcome);
+                    let kind = if self.wallpaper.is_active() {
+                        MsgKind::Ok
+                    } else {
+                        MsgKind::Info
+                    };
+                    self.set_status(msg, kind);
+                }
+                Err(err) => {
+                    self.set_status(format!("Wallpaper error: {err}"), MsgKind::Error);
+                }
+            }
+        } else if !cfg!(test) && self.wallpaper.is_active() {
+            let _ = wallpaper::apply(&self.wallpaper);
+        }
     }
 
     // ----- selector helpers -------------------------------------------------

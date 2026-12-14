@@ -815,3 +815,58 @@ fn theme_modal_renders_all_themes_and_preview() {
     assert!(text.contains("Matrix Phosphor"));
     assert!(text.contains("Live Preview"));
 }
+
+#[test]
+fn wallpaper_unpaints_canvas_even_at_zero_transparency() {
+    let mut app = test_app();
+    assert_eq!(app.transparency, 0);
+    app.wallpaper.path = Some("desktopWallpaper".to_string());
+    app.wallpaper.opacity = 25;
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(139, 0)].bg, Color::Reset);
+    assert_eq!(buf[(0, 1)].bg, Color::Reset);
+    assert_eq!(buf[(139, 35)].bg, Color::Reset);
+
+    let header: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(header.contains("F10 transparency 0%"), "{header}");
+    assert!(header.contains("▣ bg 25%"), "{header}");
+}
+
+#[test]
+fn wallpaper_modal_renders_controls() {
+    let mut app = test_app();
+    app.open_wallpaper_modal();
+    let text = render(&mut app, 130, 36);
+    assert!(text.contains("Wallpaper (F12 / Ctrl+B)"), "{text}");
+    assert!(text.contains("Image Path"), "{text}");
+    assert!(text.contains("Opacity"), "{text}");
+    assert!(text.contains("Stretch Mode"), "{text}");
+    assert!(text.contains("Quick Pick"), "{text}");
+}
+
+#[test]
+fn prompt_box_is_transparent_with_wallpaper_and_opacity() {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
+
+    for (transparency, wallpaper_path) in [(0, Some("desktopWallpaper")), (20, None)] {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.transparency = transparency;
+        app.wallpaper.path = wallpaper_path.map(str::to_string);
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        let prompt_y = (0..36)
+            .find(|&y| {
+                let row: String = (0..140).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains("Ask anything")
+            })
+            .expect("Prompt placeholder row should render on Run tab");
+        assert_eq!(buf[(4, prompt_y)].bg, Color::Reset);
+        assert_eq!(buf[(30, prompt_y + 2)].bg, Color::Reset);
+    }
+}

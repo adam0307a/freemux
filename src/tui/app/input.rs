@@ -39,8 +39,12 @@ impl App {
         if let Some(panel) = self.question.as_ref() {
             return panel.editing;
         }
-        if self.theme_modal.is_some() || self.skill_modal.is_some() || self.diff_modal.is_some() {
-            return false;
+        if self.theme_modal.is_some()
+            || self.wallpaper_modal.is_some()
+            || self.skill_modal.is_some()
+            || self.diff_modal.is_some()
+        {
+            return self.wallpaper_modal.is_some();
         }
         if self.session_picker.is_some() {
             return true;
@@ -86,6 +90,10 @@ impl App {
         };
         if let Some(panel) = self.question.as_mut() {
             panel.paste(text);
+            return;
+        }
+        if self.wallpaper_modal.is_some() {
+            self.paste_into_wallpaper_modal(text);
             return;
         }
         if let Some(picker) = self.session_picker.as_mut() {
@@ -187,7 +195,9 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('r') | KeyCode::Char('R') if self.session_picker.is_none() => {
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if self.session_picker.is_none() && self.wallpaper_modal.is_none() =>
+                {
                     self.start_run();
                     return;
                 }
@@ -211,6 +221,10 @@ impl App {
                     self.copy_worktree_path();
                     return;
                 }
+                KeyCode::Char('b') | KeyCode::Char('B') if self.wallpaper_modal.is_none() => {
+                    self.open_wallpaper_modal();
+                    return;
+                }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     if self.theme_modal.is_some() {
                         self.step_theme_modal(1);
@@ -220,13 +234,17 @@ impl App {
                     return;
                 }
                 KeyCode::Char('n') | KeyCode::Char('N')
-                    if self.session_picker.is_none() && self.diff_modal.is_none() =>
+                    if self.session_picker.is_none()
+                        && self.diff_modal.is_none()
+                        && self.wallpaper_modal.is_none() =>
                 {
                     self.start_new_thread();
                     return;
                 }
                 KeyCode::Char('v') | KeyCode::Char('V')
-                    if self.tab == Tab::Run && self.session_picker.is_none() =>
+                    if self.tab == Tab::Run
+                        && self.session_picker.is_none()
+                        && self.wallpaper_modal.is_none() =>
                 {
                     self.paste_clipboard_image_or_text();
                     return;
@@ -255,6 +273,16 @@ impl App {
                 },
                 MsgKind::Info,
             );
+            return;
+        }
+
+        if self.wallpaper_modal.is_some() {
+            self.handle_wallpaper_modal_key(key);
+            return;
+        }
+
+        if !ctrl && !alt && matches!(key.code, KeyCode::F(12) | KeyCode::F(11)) {
+            self.open_wallpaper_modal();
             return;
         }
 

@@ -448,6 +448,12 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     let title = format!(" {} ", parts.join(" · "));
 
+    let card_bg = if app.transparency > 0 || app.wallpaper.is_active() {
+        th().bg_canvas
+    } else {
+        th().bg_surface
+    };
+
     // Kilo-inspired recessed dark command bar with a glowing lavender left rail.
     let rail_color = if focused {
         th().accent_alt
@@ -473,7 +479,7 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
                 .add_modifier(bold_if(focused)),
         ))
         .border_style(Style::default().fg(rail_color))
-        .style(Style::default().bg(th().bg_surface).fg(th().text));
+        .style(Style::default().bg(card_bg).fg(th().text));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -498,13 +504,13 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
                 truncate_end("Last prompt (Alt+↑ to recall):", width),
                 Style::default()
                     .fg(th().dim)
-                    .bg(th().bg_surface)
+                    .bg(card_bg)
                     .add_modifier(Modifier::ITALIC),
             ))];
             for l in app.last_prompt.lines().take(height.saturating_sub(1)) {
                 h.push(Line::from(Span::styled(
                     truncate_end(l, width),
-                    Style::default().fg(th().text_muted).bg(th().bg_surface),
+                    Style::default().fg(th().text_muted).bg(card_bg),
                 )));
             }
             h
@@ -514,25 +520,25 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
                     "Ask anything…  (Enter to run · @ files · Ctrl+G IDE session)",
                     width,
                 ),
-                Style::default().fg(th().dim).bg(th().bg_surface),
+                Style::default().fg(th().dim).bg(card_bg),
             ))]
         };
         frame.render_widget(
-            Paragraph::new(hint_lines).style(Style::default().bg(th().bg_surface)),
+            Paragraph::new(hint_lines).style(Style::default().bg(card_bg)),
             input_area,
         );
     } else {
         let text_style = if selected_all {
             Style::default().bg(th().accent).fg(th().ink_dark)
         } else {
-            Style::default().fg(th().text).bg(th().bg_surface)
+            Style::default().fg(th().text).bg(card_bg)
         };
         let lines: Vec<Line> = wrapped
             .into_iter()
             .map(|l| Line::from(Span::styled(l, text_style)))
             .collect();
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(th().bg_surface)),
+            Paragraph::new(lines).style(Style::default().bg(card_bg)),
             input_area,
         );
     }
@@ -562,19 +568,19 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
                 backend_lbl,
                 Style::default()
                     .fg(th().accent_alt)
-                    .bg(th().bg_surface)
+                    .bg(card_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(th().dim).bg(th().bg_surface)),
+            Span::styled(" · ", Style::default().fg(th().dim).bg(card_bg)),
             Span::styled(
                 truncate_end(&model_lbl, model_budget),
-                Style::default().fg(th().text_muted).bg(th().bg_surface),
+                Style::default().fg(th().text_muted).bg(card_bg),
             ),
-            Span::styled(" · ", Style::default().fg(th().dim).bg(th().bg_surface)),
-            Span::styled(perm_lbl, Style::default().fg(th().ok).bg(th().bg_surface)),
+            Span::styled(" · ", Style::default().fg(th().dim).bg(card_bg)),
+            Span::styled(perm_lbl, Style::default().fg(th().ok).bg(card_bg)),
         ]);
         frame.render_widget(
-            Paragraph::new(meta_line).style(Style::default().bg(th().bg_surface)),
+            Paragraph::new(meta_line).style(Style::default().bg(card_bg)),
             meta_rect,
         );
     }

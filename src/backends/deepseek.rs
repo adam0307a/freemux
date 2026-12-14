@@ -238,6 +238,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         env,
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: None,
         events: req.events.clone(),
         cancel: req.cancel.clone(),
     })

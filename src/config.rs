@@ -35,6 +35,9 @@ pub struct PipelineConfig {
     pub description: Option<String>,
     #[serde(default = "default_true")]
     pub stop_on_error: bool,
+    /// Reuse one shared git worktree across worktree-enabled steps so later steps see earlier edits.
+    #[serde(default = "default_true")]
+    pub share_worktree: bool,
     pub steps: Vec<PipelineStepConfig>,
     /// True when loaded from an implicit, untrusted project config file.
     #[serde(skip)]
@@ -47,6 +50,7 @@ impl Default for PipelineConfig {
         Self {
             description: None,
             stop_on_error: true,
+            share_worktree: true,
             steps: Vec::new(),
             from_untrusted_project: false,
         }
@@ -683,6 +687,30 @@ prompt = "Fix: {{prev}}"
         assert_eq!(pipe.steps[0].backend, Some(BackendKind::Deepseek));
         assert!(pipe.steps[1].worktree);
         assert_eq!(pipe.steps[1].prompt.as_deref(), Some("Fix: {{prev}}"));
+    }
+
+    #[test]
+    fn pipeline_share_worktree_defaults_true_and_parses_explicit_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("freemux.toml");
+
+        // Omitted `share_worktree` keeps sharing on for existing pipeline files.
+        std::fs::write(
+            &toml_path,
+            "[pipelines.p]\n[[pipelines.p.steps]]\nbackend = \"opencode\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(Some(&toml_path)).unwrap();
+        assert!(cfg.pipelines.get("p").unwrap().share_worktree);
+        assert!(PipelineConfig::default().share_worktree);
+
+        std::fs::write(
+            &toml_path,
+            "[pipelines.p]\nshare_worktree = false\n[[pipelines.p.steps]]\nbackend = \"opencode\"\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load(Some(&toml_path)).unwrap();
+        assert!(!cfg.pipelines.get("p").unwrap().share_worktree);
     }
 
     #[test]

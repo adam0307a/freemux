@@ -10,7 +10,11 @@ impl App {
             return;
         };
         self.file_picker = None;
-        self.diff_modal = Some(DiffModal { diff, scroll: 0 });
+        self.diff_modal = Some(DiffModal {
+            diff,
+            scroll: 0,
+            busy: None,
+        });
     }
 
     pub(in crate::tui::app) fn handle_diff_modal_key(&mut self, key: KeyEvent) {
@@ -24,10 +28,15 @@ impl App {
         }
         let mut action = Action::None;
         if let Some(modal) = self.diff_modal.as_mut() {
+            let is_busy = modal.busy.is_some();
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(6) => action = Action::Close,
-                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => action = Action::Apply,
-                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('d') => {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(6) if !is_busy => {
+                    action = Action::Close
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter if !is_busy => {
+                    action = Action::Apply
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('d') if !is_busy => {
                     action = Action::Discard
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => action = Action::CopyPath,
@@ -61,32 +70,46 @@ impl App {
                 }
             }
             Action::Apply => {
-                if let Some(modal) = self.diff_modal.take() {
+                if let Some(modal) = self.diff_modal.as_mut() {
                     let repo = PathBuf::from(&modal.diff.repo_root);
                     let wt = PathBuf::from(&modal.diff.worktree_path);
-                    match worktree::apply_worktree_changes(&repo, &wt) {
-                        Ok(msg) => {
-                            if let Some(res) = self.result.as_mut() {
-                                res.worktree = None;
-                            }
-                            self.set_status(msg, MsgKind::Ok);
-                        }
-                        Err(err) => {
-                            self.diff_modal = Some(modal);
-                            self.set_status(format!("Apply failed: {err:#}"), MsgKind::Error);
-                        }
-                    }
+                    let worktree_path = modal.diff.worktree_path.clone();
+                    modal.busy = Some("Applying patch…");
+                    self.set_status("Applying worktree patch…", MsgKind::Info);
+                    let tx = self.run_tx.clone();
+                    tokio::spawn(async move {
+                        let result = worktree::apply_worktree_changes(&repo, &wt)
+                            .await
+                            .map_err(|err| format!("{err:#}"));
+                        let _ = tx.send(RunEvent::WorktreeApplied {
+                            worktree_path,
+                            result,
+                        });
+                    });
                 }
             }
             Action::Discard => {
                 if let Some(modal) = self.diff_modal.take() {
                     let repo = PathBuf::from(&modal.diff.repo_root);
                     let wt = PathBuf::from(&modal.diff.worktree_path);
-                    let _ = worktree::remove_worktree(&repo, &wt);
-                    if let Some(res) = self.result.as_mut() {
+                    let worktree_path = modal.diff.worktree_path.clone();
+                    if let Some(res) = self.result.as_mut()
+                        && res
+                            .worktree
+                            .as_ref()
+                            .is_some_and(|w| w.worktree_path == worktree_path)
+                    {
                         res.worktree = None;
                     }
-                    self.set_status("Discarded worktree changes.", MsgKind::Warn);
+                    self.set_status("Discarding worktree…", MsgKind::Warn);
+                    let tx = self.run_tx.clone();
+                    tokio::spawn(async move {
+                        let error = worktree::remove_worktree(&repo, &wt)
+                            .await
+                            .err()
+                            .map(|err| format!("{err:#}"));
+                        let _ = tx.send(RunEvent::WorktreeDiscarded { error });
+                    });
                 }
             }
         }
@@ -114,9 +137,12 @@ impl App {
         picker.rebuild_filtered();
         let tx = self.run_tx.clone();
         std::thread::spawn(move || {
-            discover_per_source_each(250, |sessions| {
-                let _ = tx.send(RunEvent::SessionsFound { load_id, sessions });
-            });
+            let tx_found = tx.clone();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                discover_per_source_each(250, |sessions| {
+                    let _ = tx_found.send(RunEvent::SessionsFound { load_id, sessions });
+                });
+            }));
             let _ = tx.send(RunEvent::SessionScanDone { load_id });
         });
     }
@@ -667,6 +693,267 @@ impl App {
                 self.set_status("Refreshed CLI & skill detection.", MsgKind::Info);
             }
             _ => {}
+        }
+    }
+
+    pub fn open_wallpaper_modal(&mut self) {
+        let cwd = self.effective_cwd();
+        let candidates = if cfg!(test) {
+            Vec::new()
+        } else {
+            wallpaper::scan_candidate_images(&cwd)
+        };
+        let current = self.wallpaper.path.as_deref().unwrap_or("");
+        let selected = candidates
+            .iter()
+            .position(|p| p.to_string_lossy() == current)
+            .unwrap_or(0);
+        self.wallpaper_modal = Some(WallpaperModal {
+            original: self.wallpaper.clone(),
+            draft: self.wallpaper.clone(),
+            path_input: TextInput::new(current),
+            focus: WallpaperFocus::Path,
+            candidates,
+            selected,
+            scroll: 0,
+            error: None,
+        });
+        self.set_status(
+            "Wallpaper (F12 / Ctrl+B) — paste path, Tab section, Enter save, Esc revert.",
+            MsgKind::Info,
+        );
+    }
+
+    fn apply_wallpaper_preview(&mut self, cfg: WallpaperConfig) {
+        self.wallpaper = cfg;
+        if !cfg!(test) {
+            let _ = wallpaper::apply(&self.wallpaper);
+        }
+    }
+
+    pub(in crate::tui::app) fn paste_into_wallpaper_modal(&mut self, text: &str) {
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let cwd = self.effective_cwd();
+        let resolved = wallpaper::resolve_wallpaper_input(first_line, &cwd);
+        let Some(modal) = self.wallpaper_modal.as_mut() else {
+            return;
+        };
+        let cleaned = match &resolved {
+            Ok(Some(path)) => path.clone(),
+            Ok(None) => String::new(),
+            Err(_) => first_line.to_string(),
+        };
+        modal.path_input.set_value(&cleaned);
+        modal.focus = WallpaperFocus::Path;
+        match resolved {
+            Ok(opt) => {
+                modal.error = None;
+                modal.draft.path = opt;
+                let preview = modal.draft.clone();
+                self.apply_wallpaper_preview(preview);
+            }
+            Err(err) => {
+                modal.error = Some(err);
+            }
+        }
+    }
+
+    fn commit_wallpaper_modal(&mut self) {
+        let cwd = self.effective_cwd();
+        let raw = self
+            .wallpaper_modal
+            .as_ref()
+            .map(|m| m.path_input.value())
+            .unwrap_or_default();
+        match wallpaper::resolve_wallpaper_input(&raw, &cwd) {
+            Ok(resolved) => {
+                let mut modal = self.wallpaper_modal.take().expect("modal checked");
+                modal.draft.path = resolved;
+                self.wallpaper = modal.draft;
+                let outcome = if cfg!(test) {
+                    Outcome::Manual
+                } else {
+                    wallpaper::save(&self.wallpaper);
+                    wallpaper::apply(&self.wallpaper)
+                };
+                let msg = if cfg!(test) && self.wallpaper.is_active() {
+                    format!(
+                        "Wallpaper saved: {} ({}%).",
+                        self.wallpaper.display_name(),
+                        self.wallpaper.opacity
+                    )
+                } else {
+                    wallpaper::status_from_outcome(&self.wallpaper, &outcome)
+                };
+                let kind = match outcome {
+                    Outcome::Applied => MsgKind::Ok,
+                    Outcome::Manual => {
+                        if self.wallpaper.is_active() {
+                            MsgKind::Ok
+                        } else {
+                            MsgKind::Info
+                        }
+                    }
+                    Outcome::Failed(_) => MsgKind::Warn,
+                };
+                self.set_status(msg, kind);
+            }
+            Err(err) => {
+                if let Some(modal) = self.wallpaper_modal.as_mut() {
+                    modal.error = Some(err.clone());
+                    modal.focus = WallpaperFocus::Path;
+                }
+                self.set_status(err, MsgKind::Warn);
+            }
+        }
+    }
+
+    fn cancel_wallpaper_modal(&mut self) {
+        let Some(modal) = self.wallpaper_modal.take() else {
+            return;
+        };
+        self.apply_wallpaper_preview(modal.original);
+        self.set_status("Wallpaper unchanged.", MsgKind::Info);
+    }
+
+    pub(in crate::tui::app) fn handle_wallpaper_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if key.code == KeyCode::Esc {
+            self.cancel_wallpaper_modal();
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            self.commit_wallpaper_modal();
+            return;
+        }
+
+        let mut preview_to_apply: Option<WallpaperConfig> = None;
+        let has_gallery = self
+            .wallpaper_modal
+            .as_ref()
+            .is_some_and(|m| !m.candidates.is_empty());
+
+        if let Some(modal) = self.wallpaper_modal.as_mut() {
+            if key.code == KeyCode::Tab {
+                modal.path_input.clear_selection();
+                modal.focus = modal.focus.cycle(!shift, has_gallery);
+                return;
+            }
+            if key.code == KeyCode::BackTab {
+                modal.path_input.clear_selection();
+                modal.focus = modal.focus.cycle(false, has_gallery);
+                return;
+            }
+            if (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')))
+                || (modal.focus != WallpaperFocus::Path
+                    && matches!(key.code, KeyCode::Char('d' | 'D')))
+            {
+                modal.path_input.set_value("desktopWallpaper");
+                modal.draft.path = Some("desktopWallpaper".to_string());
+                modal.error = None;
+                preview_to_apply = Some(modal.draft.clone());
+            } else if modal.focus != WallpaperFocus::Path
+                && matches!(key.code, KeyCode::Char('x' | 'X'))
+            {
+                modal.path_input.clear();
+                modal.draft.path = None;
+                modal.error = None;
+                preview_to_apply = Some(modal.draft.clone());
+            } else {
+                match modal.focus {
+                    WallpaperFocus::Path => match key.code {
+                        KeyCode::Down => {
+                            modal.path_input.clear_selection();
+                            modal.focus = WallpaperFocus::Opacity;
+                        }
+                        KeyCode::Char('u' | 'U') if ctrl => {
+                            modal.path_input.clear();
+                            modal.error = None;
+                        }
+                        _ => {
+                            handle_textinput_key(&mut modal.path_input, key);
+                            modal.error = None;
+                        }
+                    },
+                    WallpaperFocus::Opacity => match key.code {
+                        KeyCode::Left | KeyCode::Char('-') => {
+                            modal.draft.step_opacity(false);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        KeyCode::Right | KeyCode::Char('+' | '=') => {
+                            modal.draft.step_opacity(true);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        KeyCode::Up => modal.focus = WallpaperFocus::Path,
+                        KeyCode::Down => modal.focus = WallpaperFocus::Stretch,
+                        _ => {}
+                    },
+                    WallpaperFocus::Stretch => match key.code {
+                        KeyCode::Left => {
+                            modal.draft.stretch = modal.draft.stretch.cycle(false);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        KeyCode::Right | KeyCode::Char(' ') => {
+                            modal.draft.stretch = modal.draft.stretch.cycle(true);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        KeyCode::Up => modal.focus = WallpaperFocus::Opacity,
+                        KeyCode::Down => {
+                            modal.focus = if has_gallery {
+                                WallpaperFocus::Gallery
+                            } else {
+                                WallpaperFocus::Path
+                            };
+                        }
+                        _ => {}
+                    },
+                    WallpaperFocus::Gallery => match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if !modal.candidates.is_empty() && modal.selected > 0 {
+                                modal.selected -= 1;
+                                let chosen = modal.candidates[modal.selected]
+                                    .to_string_lossy()
+                                    .into_owned();
+                                modal.path_input.set_value(&chosen);
+                                modal.draft.path = Some(chosen);
+                                modal.error = None;
+                                preview_to_apply = Some(modal.draft.clone());
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if modal.selected + 1 < modal.candidates.len() {
+                                modal.selected += 1;
+                                let chosen = modal.candidates[modal.selected]
+                                    .to_string_lossy()
+                                    .into_owned();
+                                modal.path_input.set_value(&chosen);
+                                modal.draft.path = Some(chosen);
+                                modal.error = None;
+                                preview_to_apply = Some(modal.draft.clone());
+                            }
+                        }
+                        KeyCode::Left | KeyCode::Char('-') => {
+                            modal.draft.step_opacity(false);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        KeyCode::Right | KeyCode::Char('+' | '=') => {
+                            modal.draft.step_opacity(true);
+                            preview_to_apply = Some(modal.draft.clone());
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+
+        if let Some(cfg) = preview_to_apply {
+            self.apply_wallpaper_preview(cfg);
         }
     }
 

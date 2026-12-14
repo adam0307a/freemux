@@ -1648,6 +1648,7 @@ fn persist_config_excludes_untrusted_project_roles_and_pipelines() {
         PipelineConfig {
             description: None,
             stop_on_error: true,
+            share_worktree: true,
             steps: Vec::new(),
             from_untrusted_project: true,
         },
@@ -1662,4 +1663,129 @@ fn persist_config_excludes_untrusted_project_roles_and_pipelines() {
     assert!(written.contains("reviewer"));
     assert!(!written.contains("repo_role"));
     assert!(!written.contains("repo_pipe"));
+}
+
+#[test]
+fn diff_modal_apply_and_discard_events_update_state_and_status() {
+    let mut app = test_app();
+    let wt_path = "/tmp/wt-test-1".to_string();
+    let diff = WorktreeDiff {
+        repo_root: "/tmp/repo".to_string(),
+        worktree_path: wt_path.clone(),
+        stat: " 1 file changed, 1 insertion(+)".to_string(),
+        files_changed: 1,
+        insertions: 1,
+        deletions: 0,
+        diff: "+hello\n".to_string(),
+        truncated: false,
+        includes_uncommitted: false,
+        base_commit: "abc1234".to_string(),
+        verify: None,
+    };
+    app.result = Some(RunResult {
+        status: "success".to_string(),
+        backend: BackendKind::Opencode,
+        agent: None,
+        model: None,
+        result: "done".to_string(),
+        session_id: None,
+        exit_code: Some(0),
+        execution_time_ms: 10,
+        stderr_excerpt: None,
+        fallback_from: None,
+        attempted_backends: Vec::new(),
+        worktree: Some(diff),
+    });
+
+    app.open_diff_modal();
+    app.diff_modal.as_mut().unwrap().busy = Some("Applying patch…");
+
+    // While busy, close/apply/discard keys must not dismiss or re-trigger the modal.
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.diff_modal.is_some());
+
+    // Error keeps modal open, clears `busy`, keeps `result.worktree`, and reports error.
+    app.handle_run_event(RunEvent::WorktreeApplied {
+        worktree_path: wt_path.clone(),
+        result: Err("conflict".to_string()),
+    });
+    let modal = app.diff_modal.as_ref().expect("modal stays open on error");
+    assert!(modal.busy.is_none());
+    assert!(app.result.as_ref().unwrap().worktree.is_some());
+    assert!(
+        app.status
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Apply failed: conflict")
+    );
+
+    // Success closes modal, clears `result.worktree`, and reports applied summary.
+    app.diff_modal.as_mut().unwrap().busy = Some("Applying patch…");
+    app.handle_run_event(RunEvent::WorktreeApplied {
+        worktree_path: wt_path.clone(),
+        result: Ok("Applied 1 file(s) (+1 -0).".to_string()),
+    });
+    assert!(app.diff_modal.is_none());
+    assert!(app.result.as_ref().unwrap().worktree.is_none());
+    assert_eq!(
+        app.status.as_ref().unwrap().text,
+        "Applied 1 file(s) (+1 -0)."
+    );
+
+    // Discard event updates status both cleanly and on cleanup warning.
+    app.handle_run_event(RunEvent::WorktreeDiscarded { error: None });
+    assert_eq!(
+        app.status.as_ref().unwrap().text,
+        "Discarded worktree changes."
+    );
+
+    app.handle_run_event(RunEvent::WorktreeDiscarded {
+        error: Some("permission denied".to_string()),
+    });
+    assert!(
+        app.status
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Worktree cleanup warning")
+    );
+}
+
+#[test]
+fn wallpaper_modal_edits_previews_reverts_and_commits() {
+    let mut app = test_app();
+    assert!(!app.wallpaper.is_active());
+
+    // F12 opens wallpaper modal; Esc reverts preview changes.
+    app.handle_key(key(KeyCode::F(12)));
+    assert!(app.wallpaper_modal.is_some());
+
+    app.handle_paste("desktop");
+    assert_eq!(app.wallpaper.path.as_deref(), Some("desktopWallpaper"));
+
+    app.handle_key(key(KeyCode::Tab)); // Opacity
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(app.wallpaper.opacity, 30);
+
+    app.handle_key(key(KeyCode::Tab)); // Stretch
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(app.wallpaper.stretch, StretchMode::Uniform);
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.wallpaper_modal.is_none());
+    assert!(!app.wallpaper.is_active());
+    assert_eq!(app.wallpaper.opacity, 25);
+
+    // Ctrl+B opens wallpaper modal; Enter commits valid path/desktopWallpaper.
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert!(app.wallpaper_modal.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Tab)); // Opacity
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Enter));
+
+    assert!(app.wallpaper_modal.is_none());
+    assert_eq!(app.wallpaper.path.as_deref(), Some("desktopWallpaper"));
+    assert_eq!(app.wallpaper.opacity, 30);
 }

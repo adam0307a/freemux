@@ -139,15 +139,15 @@ fn string_value(text: &str, member: Member) -> &str {
     text[member.value..member.end].trim_matches('"')
 }
 
-/// The `{` offset and `opacity` member of the profile `guid`.
-fn find_profile(text: &str, guid: &str) -> Option<(usize, Option<Member>)> {
+/// The `{` offset and named member of the profile `guid`.
+fn find_profile_key(text: &str, guid: &str, key: &str) -> Option<(usize, Option<Member>)> {
     objects(text).into_iter().find_map(|(brace, members)| {
         members
             .iter()
             .any(|&(k, m)| k == "guid" && string_value(text, m).eq_ignore_ascii_case(guid))
             .then(|| {
-                let opacity = members.iter().find(|(k, _)| *k == "opacity");
-                (brace, opacity.map(|&(_, m)| m))
+                let member = members.iter().find(|(k, _)| *k == key);
+                (brace, member.map(|&(_, m)| m))
             })
     })
 }
@@ -162,23 +162,29 @@ pub fn default_profile(text: &str) -> Option<String> {
     })
 }
 
-/// `opacity` of the profile `guid`: `None` if there is no such profile.
-pub fn get_opacity(text: &str, guid: &str) -> Option<Option<String>> {
-    find_profile(text, guid).map(|(_, opacity)| opacity.map(|m| text[m.value..m.end].to_string()))
+/// Raw JSON value of `key` in profile `guid`: `None` if there is no such profile.
+pub(super) fn get_profile_key(text: &str, guid: &str, key: &str) -> Option<Option<String>> {
+    find_profile_key(text, guid, key)
+        .map(|(_, member)| member.map(|m| text[m.value..m.end].to_string()))
 }
 
-/// Settings text with that profile's `opacity` set (or removed), keeping
-/// comments and every other setting. `None` if there is no such profile.
-pub fn set_opacity(text: &str, guid: &str, value: Option<&str>) -> Option<String> {
-    let (brace, opacity) = find_profile(text, guid)?;
+/// Settings text with profile `guid`'s `key` set to raw JSON `value` (or removed),
+/// keeping comments and every other setting. `None` if there is no such profile.
+pub(super) fn set_profile_key(
+    text: &str,
+    guid: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Option<String> {
+    let (brace, member) = find_profile_key(text, guid, key)?;
     let mut out = text.to_string();
-    match (opacity, value) {
+    match (member, value) {
         (Some(m), Some(v)) => out.replace_range(m.value..m.end, v),
         (None, Some(v)) => {
             let rest = &text[brace + 1..];
             let space = &rest[..rest.len() - rest.trim_start().len()];
             let space = if space.contains('\n') { space } else { " " };
-            out.insert_str(brace + 1, &format!("{space}\"opacity\": {v},"));
+            out.insert_str(brace + 1, &format!("{space}\"{key}\": {v},"));
         }
         (Some(m), None) => {
             let before = text[..m.key].trim_end();
@@ -196,26 +202,34 @@ pub fn set_opacity(text: &str, guid: &str, value: Option<&str>) -> Option<String
     Some(out)
 }
 
-/// What happened to the terminal's own opacity.
+/// `opacity` of the profile `guid`: `None` if there is no such profile.
+pub fn get_opacity(text: &str, guid: &str) -> Option<Option<String>> {
+    get_profile_key(text, guid, "opacity")
+}
+
+/// Settings text with that profile's `opacity` set (or removed), keeping
+/// comments and every other setting. `None` if there is no such profile.
+pub fn set_opacity(text: &str, guid: &str, value: Option<&str>) -> Option<String> {
+    set_profile_key(text, guid, "opacity", value)
+}
+
+/// What happened to the terminal's own setting.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Written to the Windows Terminal profile (or nothing needed changing).
     Applied,
-    /// Not Windows Terminal: the user sets the opacity in the terminal.
+    /// Not Windows Terminal: the user sets the option in the terminal.
     Manual,
     Failed(String),
 }
 
-/// Write `100 - level` as the opacity of the profile freemux runs in.
-pub fn apply(level: u8) -> Outcome {
+/// Locate the active Windows Terminal `settings.json` and running profile GUID.
+pub(super) fn locate_wt_profile() -> Result<(PathBuf, String), Outcome> {
     if std::env::var_os("WT_SESSION").is_none() {
-        return Outcome::Manual;
+        return Err(Outcome::Manual);
     }
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-        return Outcome::Manual;
-    };
-    let Some(state) = state_path("transparency_original") else {
-        return Outcome::Failed("no home directory".into());
+        return Err(Outcome::Manual);
     };
     let profile = std::env::var("WT_PROFILE_ID").ok();
     for dir in [
@@ -230,14 +244,47 @@ pub fn apply(level: u8) -> Outcome {
         let Some(guid) = profile.clone().or_else(|| default_profile(&text)) else {
             continue;
         };
-        if get_opacity(&text, &guid).is_some() {
-            return match apply_to(&path, &state, &guid, level) {
-                Ok(()) => Outcome::Applied,
-                Err(err) => Outcome::Failed(err.to_string()),
-            };
+        if get_profile_key(&text, &guid, "guid").is_some() {
+            return Ok((path, guid));
         }
     }
-    Outcome::Failed("profile not found in Windows Terminal settings".into())
+    Err(Outcome::Failed(
+        "profile not found in Windows Terminal settings".into(),
+    ))
+}
+
+/// Write updated settings atomically after ensuring a first-touch backup exists.
+pub(super) fn write_settings_atomic(
+    settings: &Path,
+    original: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    if text != original {
+        let backup = settings.with_extension("json.freemux-backup");
+        if !backup.exists() {
+            std::fs::write(backup, original)?;
+        }
+        // Rename over the file so Windows Terminal never reads half of it.
+        let temp = settings.with_extension("json.freemux-tmp");
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, settings)?;
+    }
+    Ok(())
+}
+
+/// Write `100 - level` as the opacity of the profile freemux runs in.
+pub fn apply(level: u8) -> Outcome {
+    let (path, guid) = match locate_wt_profile() {
+        Ok(found) => found,
+        Err(outcome) => return outcome,
+    };
+    let Some(state) = state_path("transparency_original") else {
+        return Outcome::Failed("no home directory".into());
+    };
+    match apply_to(&path, &state, &guid, level) {
+        Ok(()) => Outcome::Applied,
+        Err(err) => Outcome::Failed(err.to_string()),
+    }
 }
 
 /// `state` remembers each touched profile's opacity from before freemux, one
@@ -270,26 +317,17 @@ fn apply_to(settings: &Path, state: &Path, guid: &str, level: u8) -> std::io::Re
             }
             std::fs::write(state, &saved)?;
         }
-        let backup = settings.with_extension("json.freemux-backup");
-        if !backup.exists() {
-            std::fs::write(backup, &original)?;
-        }
         let opacity = (100 - level.min(100)).to_string();
         text = set_opacity(&text, guid, Some(&opacity)).unwrap_or(text);
     }
-    if text != original {
-        // Rename over the file so Windows Terminal never reads half of it.
-        let temp = settings.with_extension("json.freemux-tmp");
-        std::fs::write(&temp, &text)?;
-        std::fs::rename(&temp, settings)?;
-    }
+    write_settings_atomic(settings, &original, &text)?;
     if level == 0 && state.exists() {
         std::fs::remove_file(state)?;
     }
     Ok(())
 }
 
-fn state_path(name: &str) -> Option<PathBuf> {
+pub(super) fn state_path(name: &str) -> Option<PathBuf> {
     super::theme::theme_file_path().map(|p| p.with_file_name(name))
 }
 

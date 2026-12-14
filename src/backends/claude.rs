@@ -18,10 +18,8 @@ pub struct ParsedClaudeOutput {
     pub is_error: bool,
 }
 
-pub async fn run(req: RunRequest) -> Result<RunResult> {
-    let resolved = resolve_cli(BackendKind::Claude.binary_candidates())
-        .ok_or_else(|| anyhow!("CLI for backend 'claude' not found on PATH"))?;
-
+/// Build CLI args for `claude -p --output-format stream-json` plus the prompt sent on `stdin`.
+pub fn build_claude_invocation(req: &RunRequest) -> (Vec<String>, String) {
     let formatted_prompt =
         format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
 
@@ -51,7 +49,14 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     args.push("stream-json".to_string());
     args.push("--verbose".to_string());
     args.push("-p".to_string());
-    args.push(formatted_prompt);
+    (args, formatted_prompt)
+}
+
+pub async fn run(req: RunRequest) -> Result<RunResult> {
+    let resolved = resolve_cli(BackendKind::Claude.binary_candidates())
+        .ok_or_else(|| anyhow!("CLI for backend 'claude' not found on PATH"))?;
+
+    let (args, stdin_prompt) = build_claude_invocation(&req);
 
     let output = run_process(SpawnSpec {
         command: resolved,
@@ -60,6 +65,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         env: Vec::new(),
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: Some(stdin_prompt),
         events: req.events.clone(),
         cancel: req.cancel.clone(),
     })
@@ -178,7 +184,54 @@ pub fn parse_claude_stream_json(stdout: &str) -> ParsedClaudeOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    fn sample_req(permission: PermissionMode) -> RunRequest {
+        RunRequest {
+            backend: BackendKind::Claude,
+            agent_name: None,
+            system_prompt: Some("Stay focused.".to_string()),
+            prompt: "Inspect main".to_string(),
+            cwd: PathBuf::from("E:/freemux"),
+            model: Some("sonnet".to_string()),
+            cli_agent: None,
+            variant: None,
+            permission,
+            files: vec!["src/main.rs".to_string()],
+            session_id: Some("cld-1".to_string()),
+            timeout_sec: 60,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            verify_retries: 0,
+            events: None,
+            cancel: None,
+            questions: None,
+        }
+    }
+
+    #[test]
+    fn builds_claude_invocation_using_stdin() {
+        let (ro, stdin) = build_claude_invocation(&sample_req(PermissionMode::ReadOnly));
+        assert_eq!(ro.last().map(String::as_str), Some("-p"));
+        assert!(ro.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(ro.windows(2).any(|w| w == ["--resume", "cld-1"]));
+        assert!(!ro.iter().any(|a| a.contains("Inspect main")));
+        assert!(stdin.contains("Inspect main"));
+        assert!(stdin.contains("src/main.rs"));
+
+        let (safe, _) = build_claude_invocation(&sample_req(PermissionMode::SafeEdit));
+        assert!(
+            safe.windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+
+        let (yolo, _) = build_claude_invocation(&sample_req(PermissionMode::Yolo));
+        assert!(yolo.contains(&"--dangerously-skip-permissions".to_string()));
+    }
 
     #[test]
     fn parses_claude_result_and_session() {

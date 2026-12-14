@@ -12,9 +12,11 @@ use crate::backends::{
 };
 use crate::config::home_dir;
 use crate::process::{ProcessEvent, ProcessOutput, SpawnSpec, run_process};
-use crate::resolver::{ResolvedCommand, resolve_cli};
+use crate::resolver::{ResolutionKind, ResolvedCommand, resolve_cli};
 
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const OPENCODE_PROMPT_SPILL_BYTES: usize = if cfg!(windows) { 20 * 1024 } else { 96 * 1024 };
+const OPENCODE_CMD_FALLBACK_SPILL_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ParsedOpenCodeOutput {
@@ -28,6 +30,14 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -79,20 +89,43 @@ fn common_args(req: &RunRequest, args: &mut Vec<String>) {
     }
 }
 
-/// Output flags, prompt and attached files (always last).
-fn tail_args(req: &RunRequest, args: &mut Vec<String>) {
+/// Output flags, prompt (inline or spilled to `-f` when large) and attached files (always last).
+fn append_tail_args(
+    req: &RunRequest,
+    resolution_kind: ResolutionKind,
+    args: &mut Vec<String>,
+) -> Result<Option<TempFileGuard>> {
     args.push("--format".to_string());
     args.push("json".to_string());
     // Emit `reasoning` events so the TUI can show the model's thinking.
     args.push("--thinking".to_string());
     args.push("--auto".to_string());
     // Prompt MUST precede `-f` because yargs treats `-f` as a variadic array.
-    args.push(format_prompt(req.system_prompt.as_deref(), &req.prompt));
+    let formatted = format_prompt(req.system_prompt.as_deref(), &req.prompt);
+    let should_spill = formatted.len() > OPENCODE_PROMPT_SPILL_BYTES
+        || (resolution_kind == ResolutionKind::WindowsCmdFallback
+            && (formatted.len() > OPENCODE_CMD_FALLBACK_SPILL_BYTES
+                || formatted.contains(['\r', '\n'])));
+
+    let guard = if should_spill {
+        let raw_path = crate::config::private_temp_dir("prompts")?
+            .join(format!("freemux-prompt-{}.md", Uuid::new_v4().simple()));
+        let prompt_path = crate::config::strip_verbatim_prefix(raw_path);
+        crate::config::write_private_file(&prompt_path, formatted.as_bytes())?;
+        args.push("Follow the complete task instructions in the attached prompt file.".to_string());
+        args.push("-f".to_string());
+        args.push(prompt_path.to_string_lossy().into_owned());
+        Some(TempFileGuard(prompt_path))
+    } else {
+        args.push(formatted);
+        None
+    };
 
     for file in &req.files {
         args.push("-f".to_string());
         args.push(file.clone());
     }
+    Ok(guard)
 }
 
 /// Environment variables plus the guard that removes an isolated state dir.
@@ -122,7 +155,7 @@ async fn run_direct(req: RunRequest, resolved: ResolvedCommand) -> Result<RunRes
         args.push("--session".to_string());
         args.push(session_id.clone());
     }
-    tail_args(&req, &mut args);
+    let _prompt_guard = append_tail_args(&req, resolved.resolution_kind, &mut args)?;
 
     let (env, _isolation_guard) = backend_env(&req, false)?;
 
@@ -133,6 +166,7 @@ async fn run_direct(req: RunRequest, resolved: ResolvedCommand) -> Result<RunRes
         env,
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: None,
         events: req.events.clone(),
         cancel: req.cancel.clone(),
     })
@@ -159,7 +193,7 @@ async fn run_attached(
         bridge.session_id.clone(),
     ];
     common_args(req, &mut args);
-    tail_args(req, &mut args);
+    let _prompt_guard = append_tail_args(req, resolved.resolution_kind, &mut args)?;
 
     let mut env = vec![("PWD".to_string(), cwd)];
     env.extend(server_auth_env(&bridge.password));
@@ -184,6 +218,7 @@ async fn run_attached(
         env,
         timeout: Duration::ZERO,
         max_output_bytes: MAX_OUTPUT_BYTES,
+        stdin: None,
         events: req.events.clone(),
         cancel: Some(proc_cancel_rx),
     })
@@ -517,5 +552,59 @@ mod tests {
         let out = parse_opencode_json_output(jsonl);
         assert_eq!(out.session_id.as_deref(), Some("ses_err"));
         assert_eq!(out.error.as_deref(), Some("Invalid key"));
+    }
+
+    #[test]
+    fn append_tail_args_spills_oversized_or_multiline_cmd_fallback_prompt() {
+        let base_req = |prompt: String| RunRequest {
+            backend: BackendKind::Opencode,
+            agent_name: None,
+            system_prompt: None,
+            prompt,
+            cwd: PathBuf::from("."),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: vec!["existing.txt".to_string()],
+            session_id: None,
+            timeout_sec: 30,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            verify_retries: 0,
+            events: None,
+            cancel: None,
+            questions: None,
+        };
+
+        let mut short_args = Vec::new();
+        let short_guard = append_tail_args(
+            &base_req("short prompt".to_string()),
+            ResolutionKind::DirectBinary,
+            &mut short_args,
+        )
+        .unwrap();
+        assert!(short_guard.is_none());
+        assert!(short_args.contains(&"short prompt".to_string()));
+
+        let mut spill_args = Vec::new();
+        let multiline = "line one\nline two".to_string();
+        let guard = append_tail_args(
+            &base_req(multiline.clone()),
+            ResolutionKind::WindowsCmdFallback,
+            &mut spill_args,
+        )
+        .unwrap()
+        .expect("multiline cmd fallback prompt should spill");
+        let path = guard.0.clone();
+        assert!(path.is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), multiline);
+        let f_pos = spill_args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(spill_args[f_pos + 1], path.to_string_lossy().as_ref());
+        assert!(spill_args.windows(2).any(|w| w == ["-f", "existing.txt"]));
+        drop(guard);
+        assert!(!path.exists());
     }
 }
