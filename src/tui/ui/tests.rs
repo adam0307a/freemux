@@ -1026,8 +1026,7 @@ fn ratatui_wrapped_row_count(line: &Line<'static>, width: u16) -> usize {
     let mut terminal = Terminal::new(TestBackend::new(width, h)).unwrap();
     terminal
         .draw(|frame| {
-            let p = Paragraph::new(vec![line.clone(), Line::from("Z")])
-                .wrap(Wrap { trim: false });
+            let p = Paragraph::new(vec![line.clone(), Line::from("Z")]).wrap(Wrap { trim: false });
             frame.render_widget(p, Rect::new(0, 0, width, h));
         })
         .unwrap();
@@ -1121,7 +1120,13 @@ fn single_giant_line_scrolls_beyond_u16_max_without_truncation() {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| {
-            render_wrapped_viewport(frame, Rect::new(0, 0, width, height), &lines, &offsets, &mut scroll);
+            render_wrapped_viewport(
+                frame,
+                Rect::new(0, 0, width, height),
+                &lines,
+                &offsets,
+                &mut scroll,
+            );
         })
         .unwrap();
 

@@ -349,11 +349,7 @@ pub(super) fn wrapped_rows(line: &Line<'_>, width: usize) -> usize {
 }
 
 /// Counts how many rows `Paragraph::wrap(Wrap { trim: false })` produces for `line` at `width`.
-fn wrapped_rows_with_buf(
-    line: &Line<'_>,
-    width: usize,
-    pending_ws: &mut VecDeque<usize>,
-) -> usize {
+fn wrapped_rows_with_buf(line: &Line<'_>, width: usize, pending_ws: &mut VecDeque<usize>) -> usize {
     if width == 0 {
         return 1;
     }
@@ -445,12 +441,7 @@ fn wrapped_rows_with_buf(
 }
 
 /// Wraps a single `Line` under `Wrap { trim: false }` rules and returns only rows `[skip .. skip + take)`.
-fn wrap_line_window(
-    line: &Line<'_>,
-    width: usize,
-    skip: usize,
-    take: usize,
-) -> Vec<Line<'static>> {
+fn wrap_line_window(line: &Line<'_>, width: usize, skip: usize, take: usize) -> Vec<Line<'static>> {
     if width == 0 || take == 0 {
         return Vec::new();
     }

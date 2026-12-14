@@ -57,12 +57,8 @@ pub(super) fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible), inner);
 
     let entry = app.history.get(app.history_sel);
-    let key = crate::tui::app::HistoryCacheKey::new(
-        app.theme,
-        app.history.len(),
-        app.history_sel,
-        entry,
-    );
+    let key =
+        crate::tui::app::HistoryCacheKey::new(app.theme, app.history.len(), app.history_sel, entry);
     let mut scroll = app.history_detail_scroll;
     let detail_inner = render_cached_scrollable(
         frame,
