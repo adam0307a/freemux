@@ -45,6 +45,8 @@ pub struct WorktreeHandle {
     pub dirty_snapshot: bool,
     /// Commit SHA representing the worktree's starting baseline (after any dirty snapshot commit).
     pub base_commit: String,
+    /// Number of non-ignored untracked files skipped because snapshot size/count limits were hit.
+    pub skipped_untracked: usize,
 }
 
 /// Extracted diff summary & unified patch from an isolated worktree run.
@@ -136,13 +138,14 @@ pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         let _ = crate::config::ensure_private_dir(&worktree_dir);
     }
 
-    let dirty_snapshot = match snapshot_dirty_workspace(&repo_root, &worktree_dir).await {
-        Ok(dirty) => dirty,
-        Err(err) => {
-            let _ = remove_worktree(&repo_root, &worktree_dir).await;
-            return Err(err);
-        }
-    };
+    let (dirty_snapshot, skipped_untracked) =
+        match snapshot_dirty_workspace(&repo_root, &worktree_dir).await {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = remove_worktree(&repo_root, &worktree_dir).await;
+                return Err(err);
+            }
+        };
 
     let base_commit = match git_stdout(&worktree_dir, &["rev-parse", "HEAD"]).await {
         Ok(sha) => sha.trim().to_string(),
@@ -164,6 +167,7 @@ pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         relative_subdir,
         dirty_snapshot,
         base_commit,
+        skipped_untracked,
     })
 }
 
@@ -179,14 +183,38 @@ fn is_safe_rel_path(rel: &Path) -> bool {
         })
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct UntrackedCopySummary {
+    copied_files: usize,
+    skipped_files: usize,
+}
+
 fn copy_untracked_files(
     repo_root: &Path,
     worktree_dir: &Path,
     untracked_nul: &[u8],
-) -> Result<bool> {
+) -> Result<UntrackedCopySummary> {
+    copy_untracked_files_with_limits(
+        repo_root,
+        worktree_dir,
+        untracked_nul,
+        MAX_UNTRACKED_FILES,
+        MAX_UNTRACKED_FILE_BYTES,
+        MAX_UNTRACKED_TOTAL_BYTES,
+    )
+}
+
+fn copy_untracked_files_with_limits(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    untracked_nul: &[u8],
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<UntrackedCopySummary> {
     let mut copied_files = 0usize;
     let mut copied_bytes = 0u64;
-    let mut any_copied = false;
+    let mut skipped_files = 0usize;
     for raw in untracked_nul.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
@@ -202,13 +230,15 @@ fn copy_untracked_files(
         let Ok(meta) = std::fs::symlink_metadata(&src) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_UNTRACKED_FILE_BYTES {
+        if !meta.is_file() {
             continue;
         }
-        if copied_files >= MAX_UNTRACKED_FILES
-            || copied_bytes.saturating_add(meta.len()) > MAX_UNTRACKED_TOTAL_BYTES
+        if meta.len() > max_file_bytes
+            || copied_files >= max_files
+            || copied_bytes.saturating_add(meta.len()) > max_total_bytes
         {
-            break;
+            skipped_files += 1;
+            continue;
         }
         let dst = worktree_dir.join(rel_path);
         if let Some(parent) = dst.parent() {
@@ -218,15 +248,28 @@ fn copy_untracked_files(
             .with_context(|| format!("Failed to copy untracked file {} into worktree", rel))?;
         copied_files += 1;
         copied_bytes += meta.len();
-        any_copied = true;
     }
-    Ok(any_copied)
+    Ok(UntrackedCopySummary {
+        copied_files,
+        skipped_files,
+    })
+}
+
+/// Format a human/UI warning when untracked dirty-workspace files were skipped by snapshot limits.
+pub fn format_skipped_untracked_warning(skipped: usize) -> Option<String> {
+    (skipped > 0).then(|| {
+        format!(
+            "[freemux worktree] warning: {skipped} untracked file(s) skipped (snapshot cap: {MAX_UNTRACKED_FILES} files / {} MB per file / {} MB total)\n",
+            MAX_UNTRACKED_FILE_BYTES / (1024 * 1024),
+            MAX_UNTRACKED_TOTAL_BYTES / (1024 * 1024),
+        )
+    })
 }
 
 /// Copy uncommitted tracked edits and non-ignored untracked files from `repo_root` into
 /// `worktree_dir` and commit them as a detached baseline so `git diff HEAD` reports only
 /// changes made by the worker. `repo_root` is only read, never modified.
-async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Result<bool> {
+async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Result<(bool, usize)> {
     let tracked_patch = git_stdout_bytes(
         repo_root,
         &["diff", "--binary", "--ignore-submodules=all", "HEAD"],
@@ -256,20 +299,26 @@ async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Resu
     .await?;
     let repo_owned = repo_root.to_path_buf();
     let wt_owned = worktree_dir.to_path_buf();
-    let any_copied = tokio::task::spawn_blocking(move || {
+    let summary = tokio::task::spawn_blocking(move || {
         copy_untracked_files(&repo_owned, &wt_owned, &untracked)
     })
     .await
     .context("Untracked snapshot task panicked")??;
+    if summary.skipped_files > 0 {
+        tracing::warn!(
+            skipped = summary.skipped_files,
+            "Skipped untracked files exceeding worktree snapshot cap"
+        );
+    }
 
-    if !has_tracked_diff && !any_copied {
-        return Ok(false);
+    if !has_tracked_diff && summary.copied_files == 0 {
+        return Ok((false, summary.skipped_files));
     }
 
     run_git(worktree_dir, &["add", "--all"]).await?;
     let status = git_stdout(worktree_dir, &["status", "--porcelain"]).await?;
     if status.trim().is_empty() {
-        return Ok(false);
+        return Ok((false, summary.skipped_files));
     }
 
     run_git(
@@ -290,7 +339,7 @@ async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Resu
     .await
     .context("Failed to commit dirty workspace baseline in worktree")?;
 
-    Ok(true)
+    Ok((true, summary.skipped_files))
 }
 
 /// Inspect changes made inside `handle.worktree_dir` compared to its baseline commit.
@@ -1597,5 +1646,40 @@ mod tests {
             "from-step1\nstep2\n"
         );
         assert!(repo.join("step2.txt").is_file());
+    }
+
+    #[test]
+    fn copy_untracked_files_counts_skipped_files_when_caps_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("a.txt"), vec![b'a'; 6]).unwrap();
+        std::fs::write(src.join("too_big.txt"), vec![b'b'; 20]).unwrap();
+        std::fs::write(src.join("c.txt"), vec![b'c'; 6]).unwrap();
+        std::fs::write(src.join("d.txt"), vec![b'd'; 4]).unwrap();
+
+        let summary = copy_untracked_files_with_limits(
+            &src,
+            &dst,
+            b"a.txt\0too_big.txt\0c.txt\0d.txt\0",
+            2,
+            10,
+            15,
+        )
+        .unwrap();
+
+        assert_eq!(summary.copied_files, 2);
+        assert_eq!(summary.skipped_files, 2);
+        assert!(dst.join("a.txt").is_file());
+        assert!(!dst.join("too_big.txt").exists());
+        assert!(dst.join("c.txt").is_file());
+        assert!(!dst.join("d.txt").exists());
+
+        let warn = format_skipped_untracked_warning(summary.skipped_files).unwrap();
+        assert!(warn.contains("2 untracked file(s) skipped"), "{warn}");
+        assert!(format_skipped_untracked_warning(0).is_none());
     }
 }

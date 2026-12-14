@@ -9,7 +9,7 @@
 Download one ~12 MB Rust binary, run `fmx` (short for `freemux tui`), and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**.
 
 <img width="1917" height="1013" alt="image" src="https://github.com/user-attachments/assets/00ecd6b6-667d-4c7b-bf24-491bd324d2b3" />
-*`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 22 built-in themes).*
+*`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` / `Ctrl+T` for 22 built-in themes, `F10` for transparency, or `F12` / `Ctrl+B` / `--wallpaper` for background images; live profile sync on Windows Terminal, canvas bg reset on other emulators).*
 
 ---
 
@@ -65,18 +65,18 @@ freemux chain --steps "deepseek->opencode:safe-edit" --worktree "Fix stale cache
 
 Google moved consumer/individual Gemini CLI access to Antigravity CLI (enterprise access remains supported), so `gemini` is accepted as an alias for `agy` in configs, `--backend`, and MCP calls.
 
-| Backend | CLI Binary | Resume | Streaming | Files | Session Bridge (`Ctrl+G`) | `attach --raw` | Questions | Quota Source |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `opencode` | `opencode` | Yes | Yes | `-f` native | SQLite | No | Yes | `opencode stats` (local CLI) |
-| `kilo` | `kilo` / `kilocode` | Yes | Yes | `-f` native | SQLite | No | Yes | `api.kilo.ai` balance |
-| `claude` | `claude` | Yes | Yes | Prompt inline | JSONL | Yes | No | Anthropic OAuth usage |
-| `codex` | `codex` | No | Yes | `-i` images | JSONL | Yes | No | ChatGPT usage API |
-| `cline` | `cline` | Yes | Yes | Prompt inline | JSON | Yes | No | `api.cline.bot` balance |
-| `deepseek` | `dsh` / `deepseek-harness` | Yes | Yes | Prompt inline | Compressed logs | No | No | `api.deepseek.com` balance |
-| `copilot` | `copilot` | Yes | Yes | Prompt inline | JSON | Yes | No | GitHub Copilot usage |
-| `devin` | `devin` | Yes | No | Prompt inline | SQLite | No | No | Windsurf `GetUserStatus` |
-| `kiro` | `kiro-cli` | Yes | Yes | Prompt inline | JSON | Yes | No | `kiro-cli /usage` |
-| `agy` | `agy` (`gemini` alias) | Yes | No | Prompt inline | Antigravity IDE/CLI | Yes | No | `agy usage --json` |
+| Backend | CLI Binary | Prompt | Resume | Streaming | Files | Session Bridge (`Ctrl+G`) | `attach --raw` | Questions | Quota Source |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `opencode` | `opencode` | `argv` / `-f` spill | Yes | Yes | `-f` native | SQLite | No | Yes | `opencode stats` (local CLI) |
+| `kilo` | `kilo` / `kilocode` | `argv` / `-f` spill | Yes | Yes | `-f` native | SQLite | No | Yes | `api.kilo.ai` balance |
+| `claude` | `claude` | `stdin` | Yes | Yes | Prompt inline | JSONL | Yes | No | Anthropic OAuth usage |
+| `codex` | `codex` | `stdin` | No | Yes | `-i` images | JSONL | Yes | No | ChatGPT usage API |
+| `cline` | `cline` | `argv` | Yes | Yes | Prompt inline | JSON | Yes | No | `api.cline.bot` balance |
+| `deepseek` | `dsh` / `deepseek-harness` | `argv` | Yes | Yes | Prompt inline | Compressed logs | No | No | `api.deepseek.com` balance |
+| `copilot` | `copilot` | `argv` | Yes | Yes | Prompt inline | JSON | Yes | No | GitHub Copilot usage |
+| `devin` | `devin` | `stdin` | Yes | No | Prompt inline | SQLite | No | No | Windsurf `GetUserStatus` |
+| `kiro` | `kiro-cli` | `argv` | Yes | Yes | Prompt inline | JSON | Yes | No | `kiro-cli /usage` |
+| `agy` | `agy` (`gemini` alias) | `argv` | Yes | No | Prompt inline | Antigravity IDE/CLI | Yes | No | `agy usage --json` |
 
 ---
 

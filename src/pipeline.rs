@@ -722,6 +722,12 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
                         handle.worktree_dir.display()
                     ),
                 );
+                if let Some(warn) =
+                    crate::worktree::format_skipped_untracked_warning(handle.skipped_untracked)
+                    && let Some(tx) = &req.events
+                {
+                    let _ = tx.send(crate::process::ProcessEvent::Stderr(warn));
+                }
                 shared_step_base = Some(handle.base_commit.clone());
                 shared_wt = Some(handle);
             } else if let Some(ref wt) = shared_wt {

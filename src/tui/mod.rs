@@ -64,6 +64,10 @@ pub async fn run(
                 DisableBracketedPaste
             );
             previous_hook(info);
+        } else {
+            // Never write to stderr while raw mode / alternate screen is active;
+            // persist background worker panics cleanly for inspection.
+            record_background_panic(info);
         }
     }));
 
@@ -187,4 +191,45 @@ fn spawn_quota_forwarder(tx: mpsc::UnboundedSender<RunEvent>) {
             }
         }
     });
+}
+
+fn format_panic_entry(info: &std::panic::PanicHookInfo<'_>, ts_unix: u64) -> String {
+    let thread = std::thread::current();
+    let thread_name = thread.name().unwrap_or("<unnamed>");
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    };
+    format!("[{ts_unix}] thread '{thread_name}' panicked at {location}: {payload}\n")
+}
+
+fn record_background_panic(info: &std::panic::PanicHookInfo<'_>) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = theme::theme_file_path().map(|p| p.with_file_name("panic.log")) else {
+        return;
+    };
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format_panic_entry(info, ts_unix);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+    }
 }

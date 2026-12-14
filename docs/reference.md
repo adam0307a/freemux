@@ -27,6 +27,7 @@
 | `F8` | Show / hide agent **thinking** (dim italic `∴` lines in Activity — OpenCode/Kilo, Claude Code, Cline, Codex, DeepSeek) |
 | `F7` / `Ctrl+T` | Open **Theme Picker** across **22 themes** (`↑↓`/wheel live preview, `Enter` apply & save to `~/.freemux/theme`, `Esc` revert) |
 | `F10` / `Shift+F10` | **Transparency** in 10% steps (0–100%, saved to `~/.freemux/transparency`). Under Windows Terminal freemux also writes the profile's `opacity` to `settings.json` (backup: `settings.json.freemux-backup`, restored at 0%). |
+| `F12` / `Ctrl+B` (`F11` alias) | Open **Wallpaper** configurator (`~/.freemux/wallpaper`): paste/drop an image path, pick from recent images, adjust opacity (5–100%) and stretch mode, or toggle Windows Desktop wallpaper (`desktopWallpaper`). Under Windows Terminal updates the profile's `backgroundImage` keys live (originals saved in `~/.freemux/wallpaper_original` and restored on clear). On other terminal emulators freemux clears its canvas cells (`Color::Reset`) so the emulator's own configured background image shows through. |
 | `Ctrl+X` / `Esc` × 2 | Cancel the active run (terminates the full process tree) |
 | Agent questions | When an **OpenCode / Kilo** agent calls its `question` tool, a panel opens over the TUI: `Tab`/`←→` switch questions, `↑↓` or `1-9` pick, `Enter` confirm, `Esc` dismiss. Waiting for your answer does not count toward the run timeout. |
 | `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |
@@ -41,13 +42,13 @@
 
 | Command | Purpose |
 | --- | --- |
-| `freemux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
-| `fmx [--attach antigravity]` | Shortcut for `freemux tui`, installed next to `freemux`; every flag goes to the TUI |
-| `freemux attach <antigravity\|claude\|codex\|opencode\|kilo\|cline\|copilot\|devin\|kiro\|deepseek> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions (`--full` / `--history` / `--raw`) |
+| `freemux tui [--attach antigravity] [--wallpaper <PATH\|desktop\|none>]` | Interactive terminal UI (recommended starting point — no config required) |
+| `fmx [--attach antigravity] [--wallpaper <PATH\|desktop\|none>]` | Shortcut for `freemux tui`, installed next to `freemux`; every flag goes to the TUI |
+| `freemux attach <antigravity\|claude\|codex\|opencode\|kilo\|cline\|copilot\|devin\|kiro\|deepseek> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions (`--full` / `--history` / `--raw` / `--wallpaper`) |
 | `freemux run --backend <name> [--fallback a,b] [--worktree [--verify "<cmd>"]] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, `--permission`, `--model`, `--timeout`) |
-| `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--verify "<cmd>"`, `--list`) |
+| `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--no-share-worktree`, `--verify "<cmd>"`, `--list`) |
 | `freemux parallel -b agy,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
-| `freemux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `freemux` skill across detected CLI & IDE skill folders |
+| `freemux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `freemux` skill across detected CLI & IDE skill folders (`install --all` installs to all known targets even if not yet detected) |
 | `freemux setup <antigravity\|claude-desktop\|claude-code\|cursor> [--dry-run] [--remove] [--config <path>]` | One-command host IDE setup: configures `freemux serve` MCP entry (with backup) and installs the built-in skill |
 | `freemux doctor [--json] [--no-quota]` | Detect installed CLI backends with live quota/usage (`--no-quota` skips network/CLI quota lookups) |
 | `freemux sessions [source] [--json]` | List recent local IDE and agent CLI sessions with short IDs and titles |
@@ -97,12 +98,12 @@ claude mcp add freemux -- /path/to/freemux serve
 
 ### MCP Tools Exposed by `freemux serve`
 
-- `list_backends` — Detects installed CLI backends, how each binary/shim is resolved, and live `quota` status.
+- `list_backends` — Detects installed CLI backends, capabilities (`prompt_stdin`, `files`, `worktree`, etc.), binary/shim resolution, and live `quota` status.
 - `list_agents` — Lists configured worker roles from `freemux.toml`.
-- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `background`).
-- `list_pipelines` / `run_chain` — Lists and runs sequential output → input pipelines (`steps`, `pipeline`, `worktree`, `verify`, `background`).
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `background`). Backends with `prompt_stdin` receive prompts over `stdin` (`opencode`/`kilo` spill oversized prompts to temp `-f` files).
+- `list_pipelines` / `run_chain` — Lists and runs sequential output → input pipelines (`steps`, `pipeline`, `worktree`, `share_worktree` defaulting to `true`, `verify`, `background`).
 - `run_parallel` — Runs independent tasks concurrently (`tasks` and/or `backends` shorthand, shared `prompt`/`cwd`/`permission`/`worktree`/`verify`, `max_concurrency`, `background`).
-- `job_status` / `job_result` / `cancel_job` — Track, collect (`wait_sec` up to 300) and cancel background jobs. Jobs live in memory only while `freemux serve` runs.
+- `job_status` / `job_result` / `cancel_job` — Track, collect (`wait_sec` up to 300) and cancel background jobs; standard MCP `notifications/cancelled` also cancels in-flight synchronous tool requests, and JSON-RPC 2.0 envelopes are strictly validated. Jobs live in memory only while `freemux serve` runs.
 
 > For a headless MCP-only binary without TUI dependencies, build with `cargo build --release --no-default-features`.
 
@@ -142,6 +143,7 @@ prompt_file = "examples/agents/reviewer.md"
 
 [pipelines.review-and-fix]
 description = "Investigate root cause, apply fix in a worktree, then review the diff"
+# share_worktree = true # share one isolated worktree across chain steps (default true)
 
 [[pipelines.review-and-fix.steps]]
 name = "investigate"

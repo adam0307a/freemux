@@ -673,6 +673,10 @@ pub(crate) async fn execute_backend_with_worktree(
                 "[worktree] isolated at {}{suffix}\n",
                 handle.worktree_dir.display()
             )));
+            if let Some(warn) = worktree::format_skipped_untracked_warning(handle.skipped_untracked)
+            {
+                let _ = tx.send(ProcessEvent::Stderr(warn));
+            }
         }
         req.cwd = handle.effective_cwd();
         Some(ActiveWorktree::Owned(handle))
