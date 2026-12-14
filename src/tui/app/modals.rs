@@ -229,6 +229,10 @@ impl App {
         self.thread = FreemuxThread::new(Some(cwd));
         self.ide_context = None;
         self.session.clear();
+        self.chat_turns.clear();
+        self.result = None;
+        self.result_prompt.clear();
+        self.result_scroll = 0;
         self.set_status(
             format!("Started fresh freemux thread ({}).", self.thread.id),
             MsgKind::Ok,
@@ -277,6 +281,7 @@ impl App {
                     if self.memory_mode == MemoryMode::Off {
                         self.memory_mode = MemoryMode::Thread;
                     }
+                    self.sync_chat_turns_from_thread();
                     let mem_bytes = memory::estimate_memory_bytes(
                         &self.thread,
                         Path::new(self.cwd.value().trim()),
@@ -285,6 +290,7 @@ impl App {
                     self.session_picker = None;
                     self.tab = Tab::Run;
                     self.run_focus = RunFocus::Field(FieldId::Prompt);
+                    self.result_scroll = usize::MAX;
                     self.set_status(
                         format!(
                             "Resumed freemux thread {tid} ({count} turn(s){base_note} · {} · {} · unified memory active).",
@@ -711,6 +717,7 @@ impl App {
         self.wallpaper_modal = Some(WallpaperModal {
             original: self.wallpaper.clone(),
             draft: self.wallpaper.clone(),
+            draft_keep_on_exit: self.keep_terminal_on_exit,
             path_input: TextInput::new(current),
             focus: WallpaperFocus::Path,
             candidates,
@@ -719,7 +726,7 @@ impl App {
             error: None,
         });
         self.set_status(
-            "Wallpaper (F12 / Ctrl+B) — paste path, Tab section, Enter save, Esc revert.",
+            "Wallpaper (F12 / Ctrl+B) — Tab section, Ctrl+K keep/restore on exit, Enter save, Esc revert.",
             MsgKind::Info,
         );
     }
@@ -773,32 +780,62 @@ impl App {
             Ok(resolved) => {
                 let mut modal = self.wallpaper_modal.take().expect("modal checked");
                 modal.draft.path = resolved;
+                let keep_changed = modal.draft_keep_on_exit != self.keep_terminal_on_exit;
                 self.wallpaper = modal.draft;
+                self.keep_terminal_on_exit = modal.draft_keep_on_exit;
                 let outcome = if cfg!(test) {
                     Outcome::Manual
                 } else {
                     wallpaper::save(&self.wallpaper);
+                    crate::tui::transparency::save_keep_on_exit(self.keep_terminal_on_exit);
                     wallpaper::apply(&self.wallpaper)
                 };
-                let msg = if cfg!(test) && self.wallpaper.is_active() {
-                    format!(
-                        "Wallpaper saved: {} ({}%).",
-                        self.wallpaper.display_name(),
-                        self.wallpaper.opacity
-                    )
-                } else {
-                    wallpaper::status_from_outcome(&self.wallpaper, &outcome)
-                };
-                let kind = match outcome {
-                    Outcome::Applied => MsgKind::Ok,
-                    Outcome::Manual => {
-                        if self.wallpaper.is_active() {
-                            MsgKind::Ok
-                        } else {
-                            MsgKind::Info
-                        }
+                let (msg, kind) = if !self.wallpaper.is_active() && keep_changed {
+                    if self.keep_terminal_on_exit {
+                        (
+                            "Terminal look set to permanent (kept in Windows Terminal after exit)."
+                                .to_string(),
+                            MsgKind::Ok,
+                        )
+                    } else {
+                        (
+                            "Terminal look set to temporary (Windows Terminal restores when fmx exits)."
+                                .to_string(),
+                            MsgKind::Info,
+                        )
                     }
-                    Outcome::Failed(_) => MsgKind::Warn,
+                } else {
+                    let base = if cfg!(test) && self.wallpaper.is_active() {
+                        format!(
+                            "Wallpaper saved: {} ({}%).",
+                            self.wallpaper.display_name(),
+                            self.wallpaper.opacity
+                        )
+                    } else if self.wallpaper.is_active() && matches!(outcome, Outcome::Applied) {
+                        let suffix = if self.keep_terminal_on_exit {
+                            " (kept in terminal on exit)"
+                        } else {
+                            " (fmx only · restores on exit)"
+                        };
+                        format!(
+                            "{}{suffix}",
+                            wallpaper::status_from_outcome(&self.wallpaper, &outcome)
+                        )
+                    } else {
+                        wallpaper::status_from_outcome(&self.wallpaper, &outcome)
+                    };
+                    let kind = match outcome {
+                        Outcome::Applied => MsgKind::Ok,
+                        Outcome::Manual => {
+                            if self.wallpaper.is_active() {
+                                MsgKind::Ok
+                            } else {
+                                MsgKind::Info
+                            }
+                        }
+                        Outcome::Failed(_) => MsgKind::Warn,
+                    };
+                    (base, kind)
                 };
                 self.set_status(msg, kind);
             }
@@ -858,6 +895,11 @@ impl App {
                 modal.draft.path = Some("desktopWallpaper".to_string());
                 modal.error = None;
                 preview_to_apply = Some(modal.draft.clone());
+            } else if (ctrl && matches!(key.code, KeyCode::Char('k' | 'K')))
+                || (!matches!(modal.focus, WallpaperFocus::Path | WallpaperFocus::Gallery)
+                    && matches!(key.code, KeyCode::Char('k' | 'K')))
+            {
+                modal.draft_keep_on_exit = !modal.draft_keep_on_exit;
             } else if modal.focus != WallpaperFocus::Path
                 && matches!(key.code, KeyCode::Char('x' | 'X'))
             {
@@ -904,6 +946,14 @@ impl App {
                             preview_to_apply = Some(modal.draft.clone());
                         }
                         KeyCode::Up => modal.focus = WallpaperFocus::Opacity,
+                        KeyCode::Down => modal.focus = WallpaperFocus::KeepOnExit,
+                        _ => {}
+                    },
+                    WallpaperFocus::KeepOnExit => match key.code {
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                            modal.draft_keep_on_exit = !modal.draft_keep_on_exit;
+                        }
+                        KeyCode::Up => modal.focus = WallpaperFocus::Stretch,
                         KeyCode::Down => {
                             modal.focus = if has_gallery {
                                 WallpaperFocus::Gallery
@@ -963,6 +1013,7 @@ impl App {
         self.result = None;
         self.result_prompt.clear();
         self.result_scroll = 0;
+        self.chat_turns.clear();
         self.partial_out.clear();
         self.partial_err.clear();
         self.set_status("Output cleared.", MsgKind::Info);
@@ -985,6 +1036,264 @@ impl App {
             format!("Role '{name}' selected — write a prompt, then Ctrl+R."),
             MsgKind::Info,
         );
+    }
+
+    pub fn switch_backend(&mut self, backend: BackendKind) {
+        self.backend_idx = BackendKind::all()
+            .iter()
+            .position(|b| *b == backend)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if let Some(sel) = self.backends.iter().position(|b| b.backend == backend) {
+            self.backend_sel = sel;
+        }
+        self.tab = Tab::Run;
+        self.run_focus = RunFocus::Field(FieldId::Prompt);
+        let available = self
+            .backends
+            .iter()
+            .find(|b| b.backend == backend)
+            .is_some_and(|b| b.available);
+        if available {
+            self.set_status(format!("Backend switched to '{backend}'."), MsgKind::Ok);
+        } else {
+            self.set_status(
+                format!("Backend switched to '{backend}' (not installed on PATH)."),
+                MsgKind::Warn,
+            );
+        }
+    }
+
+    pub fn backend_picker_rows(&self) -> Vec<BackendPickerRow> {
+        let query = self
+            .backend_picker
+            .as_ref()
+            .map(|m| m.search.value())
+            .unwrap_or_default();
+        build_backend_picker_rows(&self.backends, &query)
+    }
+
+    pub(in crate::tui::app) fn backend_picker_selectable_count(&self) -> usize {
+        self.backend_picker_rows()
+            .iter()
+            .filter(|r| matches!(r, BackendPickerRow::Backend { .. }))
+            .count()
+    }
+
+    pub(in crate::tui::app) fn backend_picker_selected_backend(&self) -> Option<BackendKind> {
+        let selected = self.backend_picker.as_ref()?.selected;
+        let rows = self.backend_picker_rows();
+        rows.into_iter().find_map(|row| match row {
+            BackendPickerRow::Backend {
+                backend_idx,
+                item_idx,
+            } if item_idx == selected => self.backends.get(backend_idx).map(|b| b.backend),
+            _ => None,
+        })
+    }
+
+    pub fn open_backend_picker(&mut self) {
+        self.open_backend_picker_with_query("");
+    }
+
+    pub fn open_backend_picker_with_query(&mut self, initial_query: &str) {
+        self.slash_menu = None;
+        let active = self.effective_backend();
+        let rows = build_backend_picker_rows(&self.backends, initial_query);
+        let initial_sel = if initial_query.trim().is_empty() {
+            rows.iter()
+                .find_map(|row| match row {
+                    BackendPickerRow::Backend {
+                        backend_idx,
+                        item_idx,
+                    } if self
+                        .backends
+                        .get(*backend_idx)
+                        .is_some_and(|b| Some(b.backend) == active) =>
+                    {
+                        Some(*item_idx)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.backend_picker = Some(BackendPickerModal {
+            search: TextInput::new(initial_query),
+            selected: initial_sel,
+            scroll: 0,
+        });
+        self.set_status(
+            "Select backend — type to search, ↑↓ navigate, Enter switch, Esc close.",
+            MsgKind::Info,
+        );
+    }
+
+    pub(in crate::tui::app) fn step_backend_picker(&mut self, delta: isize) {
+        let count = self.backend_picker_selectable_count();
+        let Some(modal) = self.backend_picker.as_mut() else {
+            return;
+        };
+        if count == 0 {
+            modal.selected = 0;
+            modal.scroll = 0;
+            return;
+        }
+        let max_idx = (count - 1) as isize;
+        modal.selected = (modal.selected as isize + delta).clamp(0, max_idx) as usize;
+    }
+
+    pub(in crate::tui::app) fn commit_backend_picker(&mut self) {
+        let picked = self.backend_picker_selected_backend();
+        self.backend_picker = None;
+        if let Some(backend) = picked {
+            self.switch_backend(backend);
+        } else {
+            self.set_status("No matching backend selected.", MsgKind::Warn);
+        }
+    }
+
+    pub(in crate::tui::app) fn handle_backend_picker_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.backend_picker = None;
+                self.set_status("Cancelled backend selection.", MsgKind::Info);
+            }
+            KeyCode::Enter => self.commit_backend_picker(),
+            KeyCode::Up => self.step_backend_picker(-1),
+            KeyCode::Down => self.step_backend_picker(1),
+            KeyCode::Char('p' | 'P') if ctrl => self.step_backend_picker(-1),
+            KeyCode::Char('n' | 'N') if ctrl => self.step_backend_picker(1),
+            KeyCode::PageUp => self.step_backend_picker(-5),
+            KeyCode::PageDown => self.step_backend_picker(5),
+            _ => {
+                let mut changed = false;
+                if let Some(modal) = self.backend_picker.as_mut() {
+                    let before = modal.search.value().to_string();
+                    handle_textinput_key(&mut modal.search, key);
+                    if modal.search.value() != before {
+                        modal.selected = 0;
+                        modal.scroll = 0;
+                        changed = true;
+                    }
+                }
+                let _ = changed;
+            }
+        }
+    }
+
+    pub(in crate::tui::app) fn sync_slash_menu(&mut self) {
+        if self.tab != Tab::Run
+            || self.run_focus != RunFocus::Field(FieldId::Prompt)
+            || self.file_picker.is_some()
+        {
+            self.slash_menu = None;
+            return;
+        }
+        let text = self.prompt.text();
+        if text.contains('\n') || !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+            self.slash_menu = None;
+            return;
+        }
+        let query = text[1..].to_string();
+        let matches = SlashCommand::matching(&query);
+        if matches.is_empty() {
+            self.slash_menu = None;
+            return;
+        }
+        let selected = match &self.slash_menu {
+            Some(prev) if prev.query == query => prev.selected.min(matches.len() - 1),
+            _ => 0,
+        };
+        self.slash_menu = Some(SlashMenu {
+            query,
+            matches,
+            selected,
+        });
+    }
+
+    pub(in crate::tui::app) fn accept_slash_menu_selection(&mut self) -> bool {
+        let Some(menu) = self.slash_menu.take() else {
+            return false;
+        };
+        let Some(&cmd) = menu.matches.get(menu.selected) else {
+            return false;
+        };
+        self.prompt.clear();
+        self.execute_slash_command(cmd, None);
+        true
+    }
+
+    pub(in crate::tui::app) fn try_execute_prompt_slash_command(&mut self) -> bool {
+        let text = self.prompt.text();
+        let trimmed = text.trim();
+        if trimmed.contains('\n') || !trimmed.starts_with('/') {
+            return false;
+        }
+        let body = &trimmed[1..];
+        let mut parts = body.splitn(2, char::is_whitespace);
+        let token = parts.next().unwrap_or("");
+        let Some(cmd) = SlashCommand::parse_exact(token) else {
+            return false;
+        };
+        let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        self.prompt.clear();
+        self.slash_menu = None;
+        self.execute_slash_command(cmd, arg);
+        true
+    }
+
+    pub(in crate::tui::app) fn execute_slash_command(
+        &mut self,
+        cmd: SlashCommand,
+        arg: Option<&str>,
+    ) {
+        match cmd {
+            SlashCommand::Backend => {
+                if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(kind) = raw.parse::<BackendKind>() {
+                        self.switch_backend(kind);
+                    } else {
+                        let q = raw.to_ascii_lowercase();
+                        let prefix_hits: Vec<BackendKind> = BackendKind::all()
+                            .iter()
+                            .copied()
+                            .filter(|b| b.as_str().starts_with(&q))
+                            .collect();
+                        if prefix_hits.len() == 1 {
+                            self.switch_backend(prefix_hits[0]);
+                        } else {
+                            self.open_backend_picker_with_query(raw);
+                            self.set_status(
+                                format!("No exact backend '{raw}' — filter & pick below."),
+                                MsgKind::Warn,
+                            );
+                        }
+                    }
+                } else {
+                    self.open_backend_picker();
+                }
+            }
+            SlashCommand::Options => self.toggle_run_options(),
+            SlashCommand::Session => self.open_session_picker(),
+            SlashCommand::Theme => self.open_theme_modal(),
+            SlashCommand::Wallpaper => self.open_wallpaper_modal(),
+            SlashCommand::Worktree => {
+                self.worktree_enabled = !self.worktree_enabled;
+                self.set_status(
+                    if self.worktree_enabled {
+                        "Worktree isolation: on"
+                    } else {
+                        "Worktree isolation: off"
+                    },
+                    MsgKind::Info,
+                );
+            }
+            SlashCommand::NewThread => self.start_new_thread(),
+            SlashCommand::Clear => self.clear_output(),
+        }
     }
 
     pub(in crate::tui::app) fn use_selected_backend(&mut self) {

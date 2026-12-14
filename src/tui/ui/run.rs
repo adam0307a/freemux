@@ -9,26 +9,151 @@ pub(super) fn run_form_width(total: u16) -> u16 {
     (total / 5 * 2).clamp(46, 72)
 }
 
+fn chat_prompt_height(app: &App, total_h: u16) -> u16 {
+    let prompt_lines = app.prompt.line_count().clamp(1, 5) as u16;
+    let desired = prompt_lines.saturating_add(5);
+    desired.min(total_h.saturating_sub(4).max(4)).min(total_h)
+}
+
 pub(super) fn draw_run(frame: &mut Frame, area: Rect, app: &mut App) {
-    let cols = Layout::horizontal([
-        Constraint::Length(run_form_width(area.width)),
-        Constraint::Min(20),
-    ])
-    .split(area);
-    draw_form(frame, cols[0], app);
-    let panes =
-        Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).split(cols[1]);
-    draw_activity(frame, panes[0], app);
-    draw_result(frame, panes[1], app);
+    app.hits.run_options_toggle = None;
+    let prompt_rect = if app.run_options_open {
+        let cols = Layout::horizontal([
+            Constraint::Length(run_form_width(area.width)),
+            Constraint::Min(20),
+        ])
+        .split(area);
+        let p_rect = draw_form(frame, cols[0], app);
+        let panes = Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(cols[1]);
+        draw_activity(frame, panes[0], app);
+        draw_result(frame, panes[1], app);
+        p_rect
+    } else {
+        let prompt_h = chat_prompt_height(app, area.height);
+        if app.active.is_some() {
+            let avail = area.height.saturating_sub(prompt_h);
+            let act_h = if avail >= 14 {
+                (avail / 2).clamp(8, 14)
+            } else {
+                (avail / 2).max(2)
+            }
+            .min(avail.saturating_sub(3).max(2));
+            let rows = Layout::vertical([
+                Constraint::Min(3),
+                Constraint::Length(act_h),
+                Constraint::Length(prompt_h),
+            ])
+            .split(area);
+            draw_result(frame, rows[0], app);
+            draw_activity(frame, rows[1], app);
+            render_prompt(frame, rows[2], app);
+            rows[2]
+        } else {
+            app.hits.activity = None;
+            let rows =
+                Layout::vertical([Constraint::Min(4), Constraint::Length(prompt_h)]).split(area);
+            draw_result(frame, rows[0], app);
+            render_prompt(frame, rows[1], app);
+            rows[1]
+        }
+    };
     if matches!(
         app.run_focus,
         RunFocus::Field(FieldId::Files | FieldId::Prompt)
     ) && app.file_picker.is_some()
     {
         draw_file_picker(frame, area, app);
+        app.hits.slash_menu = None;
     } else {
         app.hits.file_picker = None;
+        if app.run_focus == RunFocus::Field(FieldId::Prompt) && app.slash_menu.is_some() {
+            draw_slash_menu(frame, area, prompt_rect, app);
+        } else {
+            app.hits.slash_menu = None;
+        }
     }
+}
+
+pub(super) fn draw_slash_menu(frame: &mut Frame, area: Rect, prompt_rect: Rect, app: &mut App) {
+    let Some(menu) = app.slash_menu.as_ref() else {
+        app.hits.slash_menu = None;
+        return;
+    };
+    let avail_h = prompt_rect.y.saturating_sub(area.y);
+    if avail_h < 3 || prompt_rect.width < 12 || menu.matches.is_empty() {
+        app.hits.slash_menu = None;
+        return;
+    }
+    let rows_needed = menu.matches.len().clamp(1, 8) as u16;
+    let popup_h = (rows_needed + 2).min(avail_h);
+    let max_w = area.right().saturating_sub(prompt_rect.x);
+    let popup_w = prompt_rect.width.max(38).min(max_w).max(12);
+    let popup = Rect {
+        x: prompt_rect.x,
+        y: prompt_rect.y.saturating_sub(popup_h),
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().border_dim))
+        .style(Style::default().bg(th().bg_surface).fg(th().text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        app.hits.slash_menu = None;
+        return;
+    }
+    app.hits.slash_menu = Some(inner);
+
+    let w = inner.width as usize;
+    let visible = inner.height as usize;
+    let lines: Vec<Line> = menu
+        .matches
+        .iter()
+        .take(visible)
+        .enumerate()
+        .map(|(i, cmd)| {
+            let selected = i == menu.selected;
+            let left = format!(" {:<13}", cmd.command());
+            let left_len = left.chars().count();
+            let desc_budget = w.saturating_sub(left_len + 1);
+            let desc = truncate_end(cmd.description(), desc_budget);
+            let desc_len = desc.chars().count();
+            let pad = w.saturating_sub(left_len + desc_len);
+            if selected {
+                let row_style = Style::default()
+                    .bg(th().accent)
+                    .fg(th().ink_dark)
+                    .add_modifier(Modifier::BOLD);
+                Line::from(vec![
+                    Span::styled(left, row_style),
+                    Span::styled(desc, row_style),
+                    Span::styled(" ".repeat(pad), row_style),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        left,
+                        Style::default()
+                            .bg(th().bg_surface)
+                            .fg(th().text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        desc,
+                        Style::default().bg(th().bg_surface).fg(th().text_muted),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::default().bg(th().bg_surface)),
+                ])
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 pub(super) fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -36,19 +161,29 @@ pub(super) fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(p) => p.target,
         None => return,
     };
-    let top_y = match target {
-        PickerTarget::Files => area.y.saturating_add(7),
-        PickerTarget::Prompt { .. } => area.y.saturating_add(10),
-    };
-    let avail_h = area.bottom().saturating_sub(top_y);
-    if avail_h < 3 || area.width < 20 {
-        return;
-    }
     let popup_w = area.width.saturating_sub(2).min(76);
-    let popup_h = avail_h.min(14);
+    let (y, popup_h) = if !app.run_options_open && matches!(target, PickerTarget::Prompt { .. }) {
+        let prompt_h = chat_prompt_height(app, area.height);
+        let avail_h = area.height.saturating_sub(prompt_h);
+        if avail_h < 3 || area.width < 20 {
+            return;
+        }
+        let h = avail_h.min(14);
+        (area.bottom().saturating_sub(prompt_h + h), h)
+    } else {
+        let top_y = match target {
+            PickerTarget::Files => area.y.saturating_add(7),
+            PickerTarget::Prompt { .. } => area.y.saturating_add(10),
+        };
+        let avail_h = area.bottom().saturating_sub(top_y);
+        if avail_h < 3 || area.width < 20 {
+            return;
+        }
+        (top_y, avail_h.min(14))
+    };
     let popup = Rect {
         x: area.x.saturating_add(1),
-        y: top_y,
+        y,
         width: popup_w,
         height: popup_h,
     };
@@ -122,12 +257,12 @@ pub(super) fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hits.file_picker = Some(inner);
 }
 
-pub(super) fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
-    let block = panel_block(" Run ", true);
+pub(super) fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) -> Rect {
+    let block = panel_block(" Run Options (F5 hide) ", true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return Rect::default();
     }
     register_selectable(app, inner);
 
@@ -174,6 +309,7 @@ pub(super) fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     render_prompt(frame, rows[header_fields], app);
+    rows[header_fields]
 }
 
 pub(super) fn render_ide_context_row(
@@ -517,7 +653,7 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             vec![Line::from(Span::styled(
                 truncate_end(
-                    "Ask anything…  (Enter to run · @ files · Ctrl+G IDE session)",
+                    "Ask anything…  (Enter run · / commands · @ files · Ctrl+G session)",
                     width,
                 ),
                 Style::default().fg(th().dim).bg(card_bg),
@@ -560,10 +696,47 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
             .permission_choice()
             .map(|p| p.to_string())
             .unwrap_or_else(|| "default".to_string());
-        let w = meta_rect.width as usize;
-        let used_fixed = backend_lbl.chars().count() + perm_lbl.chars().count() + 6;
+        let mut extra_tags = Vec::new();
+        if !app.run_options_open {
+            if app.worktree_enabled {
+                extra_tags.push("wt:on".to_string());
+            }
+            if !app.chain.value().trim().is_empty() {
+                extra_tags.push("chain".to_string());
+            }
+            if app.ide_context.is_some() {
+                extra_tags.push("ctx".to_string());
+            }
+            let nfiles = app.attached_file_count();
+            if nfiles > 0 {
+                extra_tags.push(format!("{nfiles} files"));
+            }
+        }
+        let extra_str = if extra_tags.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", extra_tags.join(" · "))
+        };
+
+        let pill_text = if app.run_options_open {
+            " ▾ F5 Hide "
+        } else {
+            " F5 Options ▸ "
+        };
+        let pill_w = pill_text.chars().count() as u16;
+        let (left_rect, pill_rect) = if meta_rect.width >= pill_w.saturating_add(14) {
+            let parts = Layout::horizontal([Constraint::Min(10), Constraint::Length(pill_w)])
+                .split(meta_rect);
+            (parts[0], Some(parts[1]))
+        } else {
+            (meta_rect, None)
+        };
+
+        let w = left_rect.width as usize;
+        let used_fixed =
+            backend_lbl.chars().count() + perm_lbl.chars().count() + extra_str.chars().count() + 7;
         let model_budget = w.saturating_sub(used_fixed);
-        let meta_line = Line::from(vec![
+        let mut meta_spans = vec![
             Span::styled(
                 backend_lbl,
                 Style::default()
@@ -578,11 +751,28 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
             Span::styled(" · ", Style::default().fg(th().dim).bg(card_bg)),
             Span::styled(perm_lbl, Style::default().fg(th().ok).bg(card_bg)),
-        ]);
+        ];
+        if !extra_str.is_empty() {
+            meta_spans.push(Span::styled(
+                extra_str,
+                Style::default().fg(th().accent_cyan).bg(card_bg),
+            ));
+        }
         frame.render_widget(
-            Paragraph::new(meta_line).style(Style::default().bg(card_bg)),
-            meta_rect,
+            Paragraph::new(Line::from(meta_spans)).style(Style::default().bg(card_bg)),
+            left_rect,
         );
+        if let Some(pr) = pill_rect {
+            app.hits.run_options_toggle = Some(pr);
+            let pill = Span::styled(
+                pill_text,
+                Style::default()
+                    .fg(th().ink_dark)
+                    .bg(th().accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            );
+            frame.render_widget(Paragraph::new(Line::from(pill)), pr);
+        }
     }
 
     if focused {
@@ -730,68 +920,110 @@ pub(super) fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
     register_selectable(app, inner);
 }
 
+fn welcome_guide_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(th().accent_alt)),
+            Span::styled(
+                "Enter  ",
+                Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "Run prompt on {} CLIs · Shift+Enter newline",
+                    BackendKind::all().len()
+                ),
+                Style::default().fg(th().text_muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(th().accent)),
+            Span::styled(
+                "F5     ",
+                Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Run Options (Backend, Model, Chain, Worktree, Cwd, Files)",
+                Style::default().fg(th().text_muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(th().ok)),
+            Span::styled(
+                "Ctrl+G ",
+                Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Attach IDE / [MUX] session (0 credits)",
+                Style::default().fg(th().text_muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(th().warn)),
+            Span::styled(
+                "F6     ",
+                Style::default().fg(th().text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Review isolated git worktree diff & Apply",
+                Style::default().fg(th().text_muted),
+            ),
+        ]),
+    ]
+}
+
 pub(super) fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.run_focus == RunFocus::Result;
     app.hits.result = Some(area);
 
-    // Before the first run, render a sleek centered FREEMUX pixel-logo welcome canvas.
-    if app.result.is_none() && app.active.is_none() {
-        let block = panel_block(" Result ", focused);
-        let inner = block.inner(area);
+    let is_empty_welcome = app.chat_turns.is_empty()
+        && app.result.is_none()
+        && app.active.is_none()
+        && app.thread.base_session.is_none();
+
+    if is_empty_welcome {
+        let title = if app.run_options_open {
+            " Chat "
+        } else {
+            " Chat · F5 Options "
+        };
+        let block = panel_block(title, focused);
+        let mut inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
         register_selectable(app, inner);
+
+        // Give the octopus mascot its own bottom lane inside Chat so every F9 size fits.
+        if !app.run_options_open
+            && let Some(lane_h) = app.mascot.fit(inner.width, inner.height)
+        {
+            let [welcome_area, lane] =
+                Layout::vertical([Constraint::Min(3), Constraint::Length(lane_h)]).areas(inner);
+            app.mascot.place(Some(lane));
+            inner = welcome_area;
+        }
+
         if inner.height >= 10 && inner.width >= 56 {
             let mut lines = Vec::new();
-            let content_h = 10usize;
+            let content_h = 11usize;
             let top_pad = (inner.height as usize).saturating_sub(content_h) / 2;
             for _ in 0..top_pad {
                 lines.push(Line::from(""));
             }
             lines.extend(render_freemux_logo(th().bg_canvas));
             lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(th().ok)),
-                Span::styled(
-                    "Ctrl+G ",
-                    Style::default().fg(th().text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "Attach IDE / [MUX] session (0 credits)",
-                    Style::default().fg(th().text_muted),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(th().accent_alt)),
-                Span::styled(
-                    "Enter  ",
-                    Style::default().fg(th().text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        "Run prompt on {} CLIs · Shift+Enter newline",
-                        BackendKind::all().len()
-                    ),
-                    Style::default().fg(th().text_muted),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(th().warn)),
-                Span::styled(
-                    "F6     ",
-                    Style::default().fg(th().text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "Review isolated git worktree diff & Apply",
-                    Style::default().fg(th().text_muted),
-                ),
-            ]));
+            lines.extend(welcome_guide_lines());
             frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+        } else if inner.height >= 4 && inner.width >= 56 {
+            frame.render_widget(
+                Paragraph::new(welcome_guide_lines()).alignment(Alignment::Center),
+                inner,
+            );
         } else {
             let msg = Line::from(Span::styled(
-                "No result yet — press Enter in Prompt (or Ctrl+R) to run.",
+                "Ask anything below (Enter run · F5 options).",
                 Style::default().fg(th().dim),
             ));
             frame.render_widget(Paragraph::new(msg), inner);
@@ -799,121 +1031,233 @@ pub(super) fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let title = match &app.result {
-        Some(r) => format!(
-            " Result · {} · {:.1}s ",
-            r.status,
-            r.execution_time_ms as f64 / 1000.0
-        ),
-        None => " Result · running ".to_string(),
+    let nturns = app.chat_turns.len();
+    let title = {
+        let mut parts = vec![if nturns > 0 {
+            format!("Chat · {nturns} turn{}", if nturns == 1 { "" } else { "s" })
+        } else {
+            "Chat".to_string()
+        }];
+        if let Some(r) = &app.result {
+            parts.push(format!(
+                "{} · {:.1}s",
+                r.status,
+                r.execution_time_ms as f64 / 1000.0
+            ));
+        } else if app.active.is_some() {
+            parts.push("running".to_string());
+        }
+        if !app.run_options_open {
+            parts.push("F5 Options".to_string());
+        }
+        format!(" {} ", parts.join(" · "))
     };
     let lines = result_lines(app);
-    let mut scroll = app.result_scroll;
-    let res_inner = render_scrollable(frame, area, title, lines, &mut scroll, focused);
-    register_selectable(app, res_inner);
-    app.result_scroll = scroll;
+    let block = panel_block(&title, focused);
+    let mut inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    // When Activity is hidden after a run, keep the mascot in Chat so reactions & F9 stay visible.
+    if !app.run_options_open
+        && app.active.is_none()
+        && let Some(lane_h) = app.mascot.fit(inner.width, inner.height)
+    {
+        let [chat_area, lane] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(lane_h)]).areas(inner);
+        app.mascot.place(Some(lane));
+        inner = chat_area;
+    }
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    let rows: usize = lines.iter().map(|l| wrapped_rows(l, width)).sum();
+    let max = rows.saturating_sub(height);
+    if app.result_scroll > max {
+        app.result_scroll = max;
+    }
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.result_scroll as u16, 0))
+        .style(Style::default().bg(th().bg_canvas).fg(th().text));
+    frame.render_widget(paragraph, inner);
+    register_selectable(app, inner);
 }
 
-pub(super) fn result_lines(app: &App) -> Vec<Line<'static>> {
-    let Some(res) = &app.result else {
-        if let Some(active) = &app.active {
-            let mut lines = vec![
-                kv("status", format!("running {}…", active.label)),
-                kv("backend", active.backend.to_string()),
-            ];
-            if let Some(wt) = &app.last_worktree_path {
-                lines.push(kv("worktree", format!("{wt} (Ctrl+Y copy)")));
-            }
-            lines.push(Line::from(""));
-            if !app.result_prompt.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "prompt",
-                    Style::default()
-                        .fg(th().accent)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for line in app.result_prompt.lines().take(8) {
-                    lines.push(Line::from(Span::styled(
-                        line.to_string(),
-                        Style::default().fg(th().text),
-                    )));
-                }
-            }
-            return lines;
-        }
-        return vec![Line::from(Span::styled(
-            "No result yet — press Enter in Prompt (or Ctrl+R) to run.",
-            Style::default().fg(th().dim),
-        ))];
-    };
-
-    let mut lines = vec![
-        kv("status", res.status.clone()),
-        kv("backend", res.backend.to_string()),
-        kv(
-            "model",
-            res.model.clone().unwrap_or_else(|| "(default)".to_string()),
-        ),
-        kv(
-            "elapsed",
-            format!("{:.1}s", res.execution_time_ms as f64 / 1000.0),
-        ),
-        kv(
-            "session",
-            res.session_id.clone().unwrap_or_else(|| "-".to_string()),
-        ),
-    ];
-
-    if let Some(orig) = res.fallback_from {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<12}", "fallback"), Style::default().fg(th().dim)),
-            Span::styled(
-                format!("{orig} -> {} (auto-recovered)", res.backend),
-                Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-
-    if let Some(wt) = &res.worktree {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<12}", "worktree"), Style::default().fg(th().dim)),
-            Span::styled(
-                format!(
-                    "{} file(s) (+{} -{}) · F6 review & Apply/Discard · Ctrl+Y copy path",
-                    wt.files_changed, wt.insertions, wt.deletions
-                ),
-                Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(kv("wt path", wt.worktree_path.clone()));
-    }
-
-    lines.push(Line::from(""));
-
-    if !app.result_prompt.is_empty() {
+fn push_chat_turn_lines(lines: &mut Vec<Line<'static>>, turn: &crate::tui::app::ChatTurn) {
+    if !turn.prompt.trim().is_empty() {
         lines.push(Line::from(Span::styled(
-            "prompt",
+            "▸ You",
             Style::default()
                 .fg(th().accent)
                 .add_modifier(Modifier::BOLD),
         )));
-        for line in app.result_prompt.lines().take(8) {
+        for line in turn.prompt.lines() {
             lines.push(Line::from(Span::styled(
-                line.to_string(),
-                Style::default().fg(th().dim),
+                format!("  {line}"),
+                Style::default().fg(th().text_muted),
             )));
         }
         lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(Span::styled(
-        "result",
+    let status_color = match turn.status.as_str() {
+        "success" => th().ok,
+        "timeout" | "cancelled" | "verify_failed" => th().warn,
+        _ => th().err,
+    };
+    let mut header = vec![
+        Span::styled(
+            format!("◆ {}", turn.backend),
+            Style::default()
+                .fg(th().accent_alt)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {}", turn.model.as_deref().unwrap_or("(default)")),
+            Style::default().fg(th().dim),
+        ),
+    ];
+    if let Some(ms) = turn.elapsed_ms {
+        header.push(Span::styled(
+            format!(" · {:.1}s", ms as f64 / 1000.0),
+            Style::default().fg(th().dim),
+        ));
+    }
+    header.push(Span::styled(
+        format!(" · {}", turn.status),
         Style::default()
-            .fg(th().accent)
+            .fg(status_color)
             .add_modifier(Modifier::BOLD),
-    )));
-    for line in res.result.lines() {
-        lines.push(Line::from(Span::raw(line.to_string())));
+    ));
+    if let Some(sid) = &turn.session_id {
+        header.push(Span::styled(
+            format!(" · {sid}"),
+            Style::default().fg(th().dim),
+        ));
+    }
+    lines.push(Line::from(header));
+
+    if let Some(orig) = turn.fallback_from {
+        lines.push(Line::from(Span::styled(
+            format!("  fallback: {orig} -> {} (auto-recovered)", turn.backend),
+            Style::default().fg(th().warn),
+        )));
+    }
+    if let Some(wt) = &turn.worktree_summary {
+        lines.push(Line::from(Span::styled(
+            format!("  worktree: {wt}"),
+            Style::default().fg(th().ok),
+        )));
+    }
+    if !turn.result.trim().is_empty() {
+        for line in turn.result.lines() {
+            lines.push(Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(th().text),
+            )));
+        }
+    }
+}
+
+pub(super) fn result_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if let Some(base) = &app.thread.base_session {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("⊕ [{} {}] ", base.ide_label, base.short_id),
+                Style::default()
+                    .fg(th().accent_cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} ({})", base.title, base.mode_label),
+                Style::default().fg(th().text_muted),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    if !app.chat_turns.is_empty() {
+        for (idx, turn) in app.chat_turns.iter().enumerate() {
+            if idx > 0 {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "────────────────────────────────────────",
+                    Style::default().fg(th().border_dim),
+                )));
+                lines.push(Line::from(""));
+            }
+            push_chat_turn_lines(&mut lines, turn);
+        }
+        if let Some(wt) = app.result.as_ref().and_then(|r| r.worktree.as_ref()) {
+            lines.push(Line::from(Span::styled(
+                format!("  wt path: {} (Ctrl+Y copy)", wt.worktree_path),
+                Style::default().fg(th().dim),
+            )));
+        }
+    } else if let Some(res) = &app.result {
+        let turn = crate::tui::app::ChatTurn {
+            prompt: app.result_prompt.clone(),
+            backend: res.backend.to_string(),
+            model: res.model.clone(),
+            status: res.status.clone(),
+            elapsed_ms: Some(res.execution_time_ms),
+            session_id: res.session_id.clone(),
+            fallback_from: res.fallback_from,
+            worktree_summary: res.worktree.as_ref().map(|wt| {
+                format!(
+                    "{} file(s) (+{} -{}) · F6 review & Apply",
+                    wt.files_changed, wt.insertions, wt.deletions
+                )
+            }),
+            result: res.result.clone(),
+        };
+        push_chat_turn_lines(&mut lines, &turn);
+    }
+
+    if let Some(active) = &app.active {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "────────────────────────────────────────",
+                Style::default().fg(th().border_dim),
+            )));
+            lines.push(Line::from(""));
+        }
+        if !app.result_prompt.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                "▸ You",
+                Style::default()
+                    .fg(th().accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for line in app.result_prompt.lines().take(8) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(th().text_muted),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("◆ {} · running {}…", active.backend, active.label),
+            Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(wt) = &app.last_worktree_path {
+            lines.push(Line::from(Span::styled(
+                format!("  worktree: {wt} (Ctrl+Y copy)"),
+                Style::default().fg(th().dim),
+            )));
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Ask anything below (Enter run · F5 options).",
+            Style::default().fg(th().dim),
+        )));
     }
     lines
 }

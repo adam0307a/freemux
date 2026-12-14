@@ -1789,3 +1789,136 @@ fn wallpaper_modal_edits_previews_reverts_and_commits() {
     assert_eq!(app.wallpaper.path.as_deref(), Some("desktopWallpaper"));
     assert_eq!(app.wallpaper.opacity, 30);
 }
+
+#[test]
+fn f5_ctrl_p_and_mouse_click_toggle_run_options_and_tab_focus() {
+    let mut app = test_app();
+    assert_eq!(app.tab, Tab::Run);
+    assert!(!app.run_options_open);
+    assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+
+    // In focused Chat mode, Tab only cycles visible panes (Prompt <-> Chat).
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.run_focus, RunFocus::Result);
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+
+    // F5 opens Run Options and moves focus from Prompt into the options drawer.
+    app.handle_key(key(KeyCode::F(5)));
+    assert!(app.run_options_open);
+    assert_eq!(app.run_focus, RunFocus::Field(FieldId::Backend));
+
+    // Esc inside an option field closes the drawer back to Prompt.
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.run_options_open);
+    assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+
+    // Ctrl+P toggles Run Options on and off.
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(app.run_options_open);
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(!app.run_options_open);
+
+    // Clicking hit rect toggles Run Options.
+    app.hits.run_options_toggle = Some(Rect::new(100, 32, 14, 1));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 102,
+        row: 32,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.run_options_open);
+}
+
+#[test]
+fn slash_backend_opens_picker_filters_and_switches_backend() {
+    let mut app = test_app();
+    assert_eq!(app.tab, Tab::Run);
+    assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+
+    app.handle_key(key(KeyCode::Char('/')));
+    app.handle_key(key(KeyCode::Char('b')));
+    let menu = app
+        .slash_menu
+        .as_ref()
+        .expect("slash menu should open on /b");
+    assert_eq!(menu.matches.first().copied(), Some(SlashCommand::Backend));
+
+    // Ctrl+P / Ctrl+N inside slash_menu must NOT toggle Run Options or start new thread.
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(!app.run_options_open);
+
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.prompt.is_empty());
+    assert!(app.slash_menu.is_none());
+    assert!(app.backend_picker.is_some());
+
+    for c in ['d', 'e', 'e', 'p'] {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    let rows = app.backend_picker_rows();
+    assert!(rows.iter().any(|r| matches!(
+        r,
+        BackendPickerRow::Backend { backend_idx, .. }
+            if app.backends[*backend_idx].backend == BackendKind::Deepseek
+    )));
+
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.backend_picker.is_none());
+    assert_eq!(app.effective_backend(), Some(BackendKind::Deepseek));
+}
+
+#[test]
+fn slash_backend_direct_arg_switches_without_running() {
+    let mut app = test_app();
+    for c in "/backend claude".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    assert!(app.slash_menu.is_none());
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.effective_backend(), Some(BackendKind::Claude));
+    assert!(app.prompt.is_empty());
+    assert!(app.active.is_none());
+}
+
+#[test]
+fn slash_unknown_path_does_not_open_menu_and_esc_closes_picker() {
+    let mut app = test_app();
+    for c in "/etc/hosts".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    assert!(app.slash_menu.is_none());
+
+    app.open_backend_picker();
+    assert!(app.backend_picker.is_some());
+    assert!(app.has_local_esc_target());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.backend_picker.is_none());
+}
+
+#[test]
+fn wallpaper_modal_toggles_keep_terminal_on_exit_and_reverts_on_esc() {
+    let mut app = test_app();
+    assert!(!app.keep_terminal_on_exit);
+
+    // Ctrl+K inside F12 toggles draft, Esc reverts it.
+    app.handle_key(key(KeyCode::F(12)));
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert!(app.wallpaper_modal.as_ref().unwrap().draft_keep_on_exit);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(!app.keep_terminal_on_exit);
+
+    // Tab 3x reaches KeepOnExit; Right toggles it and Enter saves.
+    app.handle_key(key(KeyCode::F(12)));
+    app.handle_key(key(KeyCode::Tab)); // Opacity
+    app.handle_key(key(KeyCode::Tab)); // Stretch
+    app.handle_key(key(KeyCode::Tab)); // KeepOnExit
+    assert_eq!(
+        app.wallpaper_modal.as_ref().unwrap().focus,
+        WallpaperFocus::KeepOnExit
+    );
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.wallpaper_modal.is_none());
+    assert!(app.keep_terminal_on_exit);
+}

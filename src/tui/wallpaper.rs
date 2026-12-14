@@ -327,6 +327,23 @@ pub fn apply(cfg: &WallpaperConfig) -> Outcome {
     }
 }
 
+/// Restore Windows Terminal wallpaper keys only if freemux previously modified them.
+pub fn restore_profile_if_needed() -> Outcome {
+    if !state_path("wallpaper_original").is_some_and(|p| p.exists()) {
+        return Outcome::Manual;
+    }
+    apply(&WallpaperConfig::default())
+}
+
+/// Discard captured pre-freemux wallpaper baseline so the next launch snapshots the kept state.
+pub fn discard_saved_originals() {
+    if let Some(path) = state_path("wallpaper_original")
+        && path.exists()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Apply or restore wallpaper keys in `settings` for `guid`, persisting originals in `state`.
 pub fn apply_to(
     settings: &Path,
@@ -609,5 +626,46 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found[0].ends_with("b.webp"));
         assert!(found[1].ends_with("a.png"));
+    }
+
+    #[test]
+    fn keep_exit_commits_new_baseline_so_later_temporary_session_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let state = dir.path().join("wallpaper_original");
+        let original = sample_settings("");
+        std::fs::write(&file, &original).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        // Session 1: set bg1.png, then exit in Keep mode -> discard baseline.
+        let bg1 = WallpaperConfig {
+            path: Some(r"C:\bg1.png".to_string()),
+            opacity: 40,
+            stretch: StretchMode::UniformToFill,
+        };
+        apply_to(&file, &state, GUID, &bg1).unwrap();
+        assert_eq!(
+            get_profile_key(&read(), GUID, "backgroundImage"),
+            Some(Some(r#""C:\\bg1.png""#.into()))
+        );
+        std::fs::remove_file(&state).unwrap();
+
+        // Session 2: terminal starts with bg1.png; apply bg2.png, then exit in Temporary mode.
+        let bg2 = WallpaperConfig {
+            path: Some(r"C:\bg2.png".to_string()),
+            opacity: 25,
+            stretch: StretchMode::Uniform,
+        };
+        apply_to(&file, &state, GUID, &bg2).unwrap();
+        assert_eq!(
+            get_profile_key(&read(), GUID, "backgroundImage"),
+            Some(Some(r#""C:\\bg2.png""#.into()))
+        );
+        apply_to(&file, &state, GUID, &WallpaperConfig::default()).unwrap();
+        assert_eq!(
+            get_profile_key(&read(), GUID, "backgroundImage"),
+            Some(Some(r#""C:\\bg1.png""#.into()))
+        );
+        assert!(!state.exists());
     }
 }

@@ -46,7 +46,7 @@ impl App {
         {
             return self.wallpaper_modal.is_some();
         }
-        if self.session_picker.is_some() {
+        if self.session_picker.is_some() || self.backend_picker.is_some() {
             return true;
         }
         match self.tab {
@@ -96,6 +96,15 @@ impl App {
             self.paste_into_wallpaper_modal(text);
             return;
         }
+        if let Some(modal) = self.backend_picker.as_mut() {
+            let line = text.lines().next().unwrap_or("");
+            if !line.is_empty() {
+                modal.search.insert_str(line);
+                modal.selected = 0;
+                modal.scroll = 0;
+            }
+            return;
+        }
         if let Some(picker) = self.session_picker.as_mut() {
             picker.search.insert_str(text);
             picker.rebuild_filtered();
@@ -130,6 +139,7 @@ impl App {
                     if field == FieldId::Prompt {
                         self.prompt.insert_str(text);
                         self.sync_file_picker();
+                        self.sync_slash_menu();
                     } else if let Some(input) = self.text_field_mut(field) {
                         input.insert_str(text);
                         if field == FieldId::Files {
@@ -196,9 +206,24 @@ impl App {
                     return;
                 }
                 KeyCode::Char('r') | KeyCode::Char('R')
-                    if self.session_picker.is_none() && self.wallpaper_modal.is_none() =>
+                    if self.session_picker.is_none()
+                        && self.wallpaper_modal.is_none()
+                        && self.backend_picker.is_none() =>
                 {
                     self.start_run();
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if self.tab == Tab::Run
+                        && self.session_picker.is_none()
+                        && self.diff_modal.is_none()
+                        && self.skill_modal.is_none()
+                        && self.theme_modal.is_none()
+                        && self.wallpaper_modal.is_none()
+                        && self.backend_picker.is_none()
+                        && self.slash_menu.is_none() =>
+                {
+                    self.toggle_run_options();
                     return;
                 }
                 KeyCode::Char('x') | KeyCode::Char('X') => {
@@ -236,7 +261,9 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N')
                     if self.session_picker.is_none()
                         && self.diff_modal.is_none()
-                        && self.wallpaper_modal.is_none() =>
+                        && self.wallpaper_modal.is_none()
+                        && self.backend_picker.is_none()
+                        && self.slash_menu.is_none() =>
                 {
                     self.start_new_thread();
                     return;
@@ -244,7 +271,8 @@ impl App {
                 KeyCode::Char('v') | KeyCode::Char('V')
                     if self.tab == Tab::Run
                         && self.session_picker.is_none()
-                        && self.wallpaper_modal.is_none() =>
+                        && self.wallpaper_modal.is_none()
+                        && self.backend_picker.is_none() =>
                 {
                     self.paste_clipboard_image_or_text();
                     return;
@@ -311,6 +339,11 @@ impl App {
             return;
         }
 
+        if self.backend_picker.is_some() {
+            self.handle_backend_picker_key(key);
+            return;
+        }
+
         if !ctrl
             && !alt
             && key.code == KeyCode::Esc
@@ -323,6 +356,17 @@ impl App {
 
         if !ctrl && !alt && key.code == KeyCode::F(6) {
             self.open_diff_modal();
+            return;
+        }
+        if !ctrl && !alt && key.code == KeyCode::F(5) {
+            if self.tab != Tab::Run {
+                self.tab = Tab::Run;
+                if !self.run_options_open {
+                    self.toggle_run_options();
+                }
+            } else {
+                self.toggle_run_options();
+            }
             return;
         }
 
@@ -345,6 +389,7 @@ impl App {
             && (1..=4).contains(&n)
         {
             self.file_picker = None;
+            self.slash_menu = None;
             self.tab = Tab::all()[n as usize - 1];
             return;
         }
@@ -355,6 +400,7 @@ impl App {
             && ('1'..='4').contains(&c)
         {
             self.file_picker = None;
+            self.slash_menu = None;
             self.tab = Tab::all()[c as usize - '1' as usize];
             return;
         }
@@ -371,12 +417,21 @@ impl App {
                     self.accept_file_picker_selection();
                     return;
                 }
+                if self.tab == Tab::Run
+                    && self.run_focus == RunFocus::Field(FieldId::Prompt)
+                    && self.slash_menu.is_some()
+                {
+                    self.accept_slash_menu_selection();
+                    return;
+                }
                 self.file_picker = None;
+                self.slash_menu = None;
                 self.focus_next();
                 return;
             }
             KeyCode::BackTab => {
                 self.file_picker = None;
+                self.slash_menu = None;
                 self.focus_prev();
                 return;
             }
@@ -394,7 +449,23 @@ impl App {
     pub(in crate::tui::app) fn focus_next(&mut self) {
         self.clear_active_selection();
         match self.tab {
-            Tab::Run => self.run_focus = self.run_focus.next(),
+            Tab::Run => {
+                if self.run_options_open {
+                    self.run_focus = self.run_focus.next();
+                } else {
+                    self.run_focus = match self.run_focus {
+                        RunFocus::Field(_) => {
+                            if self.active.is_some() {
+                                RunFocus::Activity
+                            } else {
+                                RunFocus::Result
+                            }
+                        }
+                        RunFocus::Activity => RunFocus::Result,
+                        RunFocus::Result => RunFocus::Field(FieldId::Prompt),
+                    };
+                }
+            }
             Tab::Roles => {
                 if let Some(draft) = self.role_draft.as_mut() {
                     draft.focus = draft.focus.step(1);
@@ -414,7 +485,23 @@ impl App {
     pub(in crate::tui::app) fn focus_prev(&mut self) {
         self.clear_active_selection();
         match self.tab {
-            Tab::Run => self.run_focus = self.run_focus.prev(),
+            Tab::Run => {
+                if self.run_options_open {
+                    self.run_focus = self.run_focus.prev();
+                } else {
+                    self.run_focus = match self.run_focus {
+                        RunFocus::Field(_) => RunFocus::Result,
+                        RunFocus::Result => {
+                            if self.active.is_some() {
+                                RunFocus::Activity
+                            } else {
+                                RunFocus::Field(FieldId::Prompt)
+                            }
+                        }
+                        RunFocus::Activity => RunFocus::Field(FieldId::Prompt),
+                    };
+                }
+            }
             Tab::Roles => {
                 if let Some(draft) = self.role_draft.as_mut() {
                     draft.focus = draft.focus.step(-1);
@@ -846,6 +933,15 @@ impl App {
     }
 
     pub(in crate::tui::app) fn handle_field_key(&mut self, field: FieldId, key: KeyEvent) {
+        if self.file_picker.is_none()
+            && self.run_options_open
+            && field != FieldId::Prompt
+            && key.code == KeyCode::Esc
+        {
+            self.clear_active_selection();
+            self.toggle_run_options();
+            return;
+        }
         if field.is_selector() {
             match key.code {
                 KeyCode::Left => self.cycle_selector(field, -1),
@@ -932,6 +1028,9 @@ impl App {
                         handle_textinput_key(&mut self.files, key);
                     }
                     self.sync_file_picker();
+                    if field == FieldId::Prompt {
+                        self.sync_slash_menu();
+                    }
                     return;
                 }
             }
@@ -941,16 +1040,58 @@ impl App {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let alt = key.modifiers.contains(KeyModifiers::ALT);
+            if let Some(menu) = self.slash_menu.as_mut() {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.slash_menu = None;
+                        return;
+                    }
+                    KeyCode::Up => {
+                        menu.selected = menu.selected.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        if !menu.matches.is_empty() {
+                            menu.selected = (menu.selected + 1).min(menu.matches.len() - 1);
+                        }
+                        return;
+                    }
+                    KeyCode::Char('p' | 'P') if ctrl => {
+                        menu.selected = menu.selected.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Char('n' | 'N') if ctrl => {
+                        if !menu.matches.is_empty() {
+                            menu.selected = (menu.selected + 1).min(menu.matches.len() - 1);
+                        }
+                        return;
+                    }
+                    KeyCode::Enter if !shift && !ctrl && !alt => {
+                        self.accept_slash_menu_selection();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if key.code == KeyCode::Enter && !shift && !ctrl && !alt {
+                if self.try_execute_prompt_slash_command() {
+                    return;
+                }
                 self.start_run();
                 return;
             }
             handle_textarea_key(&mut self.prompt, key);
             self.sync_file_picker();
+            self.sync_slash_menu();
             return;
         }
 
         match key.code {
+            KeyCode::Esc if self.run_options_open => {
+                self.clear_active_selection();
+                self.file_picker = None;
+                self.toggle_run_options();
+            }
             KeyCode::Enter | KeyCode::Down => {
                 self.clear_active_selection();
                 self.file_picker = None;
@@ -1113,6 +1254,31 @@ impl App {
 
         // Handle clicks inside modals, pickers, and drag-to-select panes.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if self.backend_picker.is_some() {
+                if let Some(rect) = self.hits.backend_picker
+                    && inside(Some(rect))
+                {
+                    let scroll = self.backend_picker.as_ref().map(|m| m.scroll).unwrap_or(0);
+                    let row_line = scroll + (mouse.row - rect.y) as usize;
+                    if let Some(&BackendPickerRow::Backend {
+                        backend_idx,
+                        item_idx,
+                    }) = self.backend_picker_rows().get(row_line)
+                    {
+                        if let Some(modal) = self.backend_picker.as_mut() {
+                            modal.selected = item_idx;
+                        }
+                        if let Some(backend) = self.backends.get(backend_idx).map(|b| b.backend) {
+                            self.backend_picker = None;
+                            self.switch_backend(backend);
+                        }
+                    }
+                } else if !inside(self.hits.backend_picker_box) {
+                    self.backend_picker = None;
+                }
+                self.selection = None;
+                return;
+            }
             if let Some(modal) = self.theme_modal.as_ref() {
                 if let Some(rect) = self.hits.theme_list
                     && inside(Some(rect))
@@ -1161,6 +1327,28 @@ impl App {
                 if inside(self.hits.session_preview) {
                     picker.preview_focus = true;
                 }
+            } else if self.tab == Tab::Run && inside(self.hits.run_options_toggle) {
+                self.selection = None;
+                self.toggle_run_options();
+                return;
+            } else if let Some(rect) = self.hits.slash_menu
+                && self.slash_menu.is_some()
+                && inside(Some(rect))
+            {
+                self.selection = None;
+                let row_offset = (mouse.row - rect.y) as usize;
+                let clicked_valid = if let Some(menu) = self.slash_menu.as_mut()
+                    && row_offset < menu.matches.len()
+                {
+                    menu.selected = row_offset;
+                    true
+                } else {
+                    false
+                };
+                if clicked_valid {
+                    self.accept_slash_menu_selection();
+                }
+                return;
             } else if let Some(rect) = self.hits.file_picker
                 && self.file_picker.is_some()
                 && inside(Some(rect))
@@ -1205,6 +1393,11 @@ impl App {
         };
         self.selection = None;
         let delta: i32 = if up { -3 } else { 3 };
+
+        if self.backend_picker.is_some() {
+            self.step_backend_picker(if up { -1 } else { 1 });
+            return;
+        }
 
         if self.theme_modal.is_some() {
             self.step_theme_modal(if up { -1 } else { 1 });

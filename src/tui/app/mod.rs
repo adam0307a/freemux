@@ -394,15 +394,22 @@ pub enum WallpaperFocus {
     Path,
     Opacity,
     Stretch,
+    KeepOnExit,
     Gallery,
 }
 
 impl WallpaperFocus {
     pub fn cycle(self, forward: bool, has_gallery: bool) -> Self {
         let stops: &[WallpaperFocus] = if has_gallery {
-            &[Self::Path, Self::Opacity, Self::Stretch, Self::Gallery]
+            &[
+                Self::Path,
+                Self::Opacity,
+                Self::Stretch,
+                Self::KeepOnExit,
+                Self::Gallery,
+            ]
         } else {
-            &[Self::Path, Self::Opacity, Self::Stretch]
+            &[Self::Path, Self::Opacity, Self::Stretch, Self::KeepOnExit]
         };
         let idx = stops.iter().position(|f| *f == self).unwrap_or(0);
         let next = if forward {
@@ -419,6 +426,7 @@ impl WallpaperFocus {
 pub struct WallpaperModal {
     pub original: WallpaperConfig,
     pub draft: WallpaperConfig,
+    pub draft_keep_on_exit: bool,
     pub path_input: TextInput,
     pub focus: WallpaperFocus,
     pub candidates: Vec<PathBuf>,
@@ -497,6 +505,20 @@ pub struct HistoryEntry {
     pub elapsed_ms: u64,
     pub session_id: Option<String>,
     pub prompt: String,
+    pub result: String,
+}
+
+/// One conversational turn displayed in the multi-turn Chat pane (`Tab::Run`).
+#[derive(Debug, Clone)]
+pub struct ChatTurn {
+    pub prompt: String,
+    pub backend: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub elapsed_ms: Option<u64>,
+    pub session_id: Option<String>,
+    pub fallback_from: Option<BackendKind>,
+    pub worktree_summary: Option<String>,
     pub result: String,
 }
 
@@ -639,6 +661,167 @@ pub enum ListRow {
     Project { label: String, count: usize },
     /// Position in [`SessionPicker::filtered`].
     Session(usize),
+}
+
+/// Built-in `/` commands available from the Run prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCommand {
+    Backend,
+    Options,
+    Session,
+    Theme,
+    Wallpaper,
+    Worktree,
+    NewThread,
+    Clear,
+}
+
+impl SlashCommand {
+    pub const ALL: [SlashCommand; 8] = [
+        SlashCommand::Backend,
+        SlashCommand::Options,
+        SlashCommand::Session,
+        SlashCommand::Theme,
+        SlashCommand::Wallpaper,
+        SlashCommand::Worktree,
+        SlashCommand::NewThread,
+        SlashCommand::Clear,
+    ];
+
+    pub fn command(self) -> &'static str {
+        match self {
+            SlashCommand::Backend => "/backend",
+            SlashCommand::Options => "/options",
+            SlashCommand::Session => "/session",
+            SlashCommand::Theme => "/theme",
+            SlashCommand::Wallpaper => "/wallpaper",
+            SlashCommand::Worktree => "/worktree",
+            SlashCommand::NewThread => "/new",
+            SlashCommand::Clear => "/clear",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SlashCommand::Backend => "Switch backend",
+            SlashCommand::Options => "Toggle run options drawer (F5)",
+            SlashCommand::Session => "Attach IDE / [MUX] session (Ctrl+G)",
+            SlashCommand::Theme => "Switch color theme (F7)",
+            SlashCommand::Wallpaper => "Wallpaper & terminal persistence (F12)",
+            SlashCommand::Worktree => "Toggle isolated git worktree",
+            SlashCommand::NewThread => "Start a new chat thread (Ctrl+N)",
+            SlashCommand::Clear => "Clear chat output (Ctrl+L)",
+        }
+    }
+
+    pub fn matching(query: &str) -> Vec<SlashCommand> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Self::ALL.to_vec();
+        }
+        let mut prefix = Vec::new();
+        let mut substr = Vec::new();
+        for &cmd in &Self::ALL {
+            let name = cmd.command().trim_start_matches('/');
+            let desc = cmd.description().to_ascii_lowercase();
+            if name.starts_with(&q) {
+                prefix.push(cmd);
+            } else if name.contains(&q) || desc.contains(&q) {
+                substr.push(cmd);
+            }
+        }
+        prefix.extend(substr);
+        prefix
+    }
+
+    pub fn parse_exact(token: &str) -> Option<SlashCommand> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "backend" | "backends" | "b" => Some(SlashCommand::Backend),
+            "options" | "opts" => Some(SlashCommand::Options),
+            "session" => Some(SlashCommand::Session),
+            "theme" => Some(SlashCommand::Theme),
+            "wallpaper" => Some(SlashCommand::Wallpaper),
+            "worktree" | "wt" => Some(SlashCommand::Worktree),
+            "new" => Some(SlashCommand::NewThread),
+            "clear" => Some(SlashCommand::Clear),
+            _ => None,
+        }
+    }
+}
+
+/// Live `/` slash-command autocomplete menu anchored above the Run prompt.
+#[derive(Debug, Clone)]
+pub struct SlashMenu {
+    pub query: String,
+    pub matches: Vec<SlashCommand>,
+    pub selected: usize,
+}
+
+/// One row of the centered `Select backend` modal list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPickerRow {
+    Heading(&'static str),
+    Spacer,
+    Backend { backend_idx: usize, item_idx: usize },
+}
+
+/// Centered searchable modal for switching the active backend (`/backend`).
+#[derive(Debug, Clone)]
+pub struct BackendPickerModal {
+    pub search: TextInput,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+/// Build grouped (`Ready` / `Not installed`) rows for [`BackendPickerModal`].
+pub(crate) fn build_backend_picker_rows(
+    backends: &[BackendInfo],
+    query: &str,
+) -> Vec<BackendPickerRow> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut ready = Vec::new();
+    let mut missing = Vec::new();
+    for (idx, info) in backends.iter().enumerate() {
+        let name = info.backend.as_str();
+        let prog = info.program.as_deref().unwrap_or("");
+        if !q.is_empty()
+            && !name.to_ascii_lowercase().contains(&q)
+            && !prog.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        if info.available {
+            ready.push(idx);
+        } else {
+            missing.push(idx);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut item_idx = 0usize;
+    if !ready.is_empty() {
+        rows.push(BackendPickerRow::Heading("Ready"));
+        for backend_idx in &ready {
+            rows.push(BackendPickerRow::Backend {
+                backend_idx: *backend_idx,
+                item_idx,
+            });
+            item_idx += 1;
+        }
+    }
+    if !ready.is_empty() && !missing.is_empty() {
+        rows.push(BackendPickerRow::Spacer);
+    }
+    if !missing.is_empty() {
+        rows.push(BackendPickerRow::Heading("Not installed"));
+        for backend_idx in &missing {
+            rows.push(BackendPickerRow::Backend {
+                backend_idx: *backend_idx,
+                item_idx,
+            });
+            item_idx += 1;
+        }
+    }
+    rows
 }
 
 /// Longest Full history preview drawn. A whole session can run to megabytes and every frame
@@ -1079,11 +1262,15 @@ impl MouseSelection {
 pub struct HitAreas {
     pub activity: Option<Rect>,
     pub result: Option<Rect>,
+    pub run_options_toggle: Option<Rect>,
     pub roles_detail: Option<Rect>,
     pub history_detail: Option<Rect>,
     pub session_list: Option<Rect>,
     pub session_preview: Option<Rect>,
     pub file_picker: Option<Rect>,
+    pub slash_menu: Option<Rect>,
+    pub backend_picker: Option<Rect>,
+    pub backend_picker_box: Option<Rect>,
     pub diff_view: Option<Rect>,
     pub skill_list: Option<Rect>,
     pub skill_preview: Option<Rect>,
@@ -1116,6 +1303,8 @@ pub struct App {
     pub transparency: u8,
     /// Native terminal background wallpaper config.
     pub wallpaper: WallpaperConfig,
+    /// Keep terminal wallpaper / opacity in Windows Terminal after `fmx` exits (`false` by default).
+    pub keep_terminal_on_exit: bool,
     pub wallpaper_modal: Option<WallpaperModal>,
     pub show_thinking: bool,
     pub should_quit: bool,
@@ -1159,6 +1348,8 @@ pub struct App {
     pub cwd: TextInput,
     pub files: TextInput,
     pub file_picker: Option<FilePicker>,
+    pub slash_menu: Option<SlashMenu>,
+    pub backend_picker: Option<BackendPickerModal>,
     pub session_picker: Option<SessionPicker>,
     pub diff_modal: Option<DiffModal>,
     pub ide_context: Option<AttachedIdeContext>,
@@ -1173,6 +1364,8 @@ pub struct App {
     pub last_prompt: String,
     pub last_worktree_path: Option<String>,
     pub run_focus: RunFocus,
+    /// Whether the left-hand Run Options drawer (`Role`, `Backend`, `Worktree`, ...) is expanded.
+    pub run_options_open: bool,
 
     // Live run state.
     pub active: Option<ActiveRun>,
@@ -1181,6 +1374,8 @@ pub struct App {
     pub result: Option<RunResult>,
     pub result_prompt: String,
     pub result_scroll: usize,
+    /// Chronological turns rendered in the Chat stream.
+    pub chat_turns: Vec<ChatTurn>,
     partial_out: String,
     partial_err: String,
     run_tx: mpsc::UnboundedSender<RunEvent>,
@@ -1240,7 +1435,7 @@ impl App {
 
         let mut app = Self {
             cfg,
-            tab: Tab::Backends,
+            tab: Tab::Run,
             theme: if cfg!(test) {
                 ThemeKind::default()
             } else {
@@ -1255,6 +1450,11 @@ impl App {
                 WallpaperConfig::default()
             } else {
                 super::wallpaper::load_saved()
+            },
+            keep_terminal_on_exit: if cfg!(test) {
+                false
+            } else {
+                super::transparency::load_keep_on_exit()
             },
             wallpaper_modal: None,
             show_thinking: true,
@@ -1302,6 +1502,8 @@ impl App {
             cwd: TextInput::new(&cwd),
             files: TextInput::default(),
             file_picker: None,
+            slash_menu: None,
+            backend_picker: None,
             session_picker: None,
             diff_modal: None,
             ide_context: None,
@@ -1323,12 +1525,18 @@ impl App {
             last_prompt: String::new(),
             last_worktree_path: None,
             run_focus: RunFocus::Field(FieldId::Prompt),
+            run_options_open: if cfg!(test) {
+                false
+            } else {
+                super::theme::load_saved_run_options_open().unwrap_or(false)
+            },
             active: None,
             activity: Vec::new(),
             activity_back: 0,
             result: None,
             result_prompt: String::new(),
             result_scroll: 0,
+            chat_turns: Vec::new(),
             partial_out: String::new(),
             partial_err: String::new(),
             run_tx,
@@ -1466,6 +1674,14 @@ impl App {
         }
         self.tab = Tab::Run;
         self.run_focus = RunFocus::Field(FieldId::Prompt);
+    }
+
+    /// Re-apply saved terminal transparency/wallpaper on startup and apply `--wallpaper` override.
+    pub fn apply_startup_terminal_appearance(&mut self, cli_override: Option<&str>) {
+        if !cfg!(test) && self.transparency > 0 {
+            let _ = super::transparency::apply(self.transparency);
+        }
+        self.apply_startup_wallpaper(cli_override);
     }
 
     /// Apply `--wallpaper` CLI override or re-apply saved wallpaper on startup.
@@ -1808,9 +2024,61 @@ impl App {
                 .is_some_and(|t| t.elapsed() <= ESC_INTERRUPT_WINDOW)
     }
 
+    /// Toggle the left-hand Run Options drawer (`F5` / `Ctrl+P` / click pill).
+    pub fn toggle_run_options(&mut self) {
+        self.run_options_open = !self.run_options_open;
+        if !cfg!(test) {
+            super::theme::save_run_options_open(self.run_options_open);
+        }
+        if self.run_options_open {
+            if self.run_focus == RunFocus::Field(FieldId::Prompt) {
+                self.run_focus = RunFocus::Field(FieldId::Backend);
+            }
+            self.set_status(
+                "Run Options opened — Tab/↑↓ fields, ←→ cycle, F5/Esc close.",
+                MsgKind::Info,
+            );
+        } else {
+            if matches!(self.run_focus, RunFocus::Field(f) if f != FieldId::Prompt) {
+                self.run_focus = RunFocus::Field(FieldId::Prompt);
+            }
+            self.set_status(
+                "Run Options hidden — press F5 or Ctrl+P anytime to reopen.",
+                MsgKind::Info,
+            );
+        }
+    }
+
+    pub(in crate::tui::app) fn sync_chat_turns_from_thread(&mut self) {
+        self.chat_turns = self
+            .thread
+            .turns
+            .iter()
+            .map(|t| ChatTurn {
+                prompt: t.prompt.clone(),
+                backend: t.backend.clone(),
+                model: t.model.clone(),
+                status: t.status.clone(),
+                elapsed_ms: None,
+                session_id: None,
+                fallback_from: None,
+                worktree_summary: None,
+                result: t.result.clone(),
+            })
+            .collect();
+    }
+
     pub(in crate::tui::app) fn has_local_esc_target(&self) -> bool {
+        if self.backend_picker.is_some() {
+            return true;
+        }
         match self.tab {
-            Tab::Run => self.file_picker.is_some(),
+            Tab::Run => {
+                self.file_picker.is_some()
+                    || self.slash_menu.is_some()
+                    || (self.run_options_open
+                        && matches!(self.run_focus, RunFocus::Field(f) if f != FieldId::Prompt))
+            }
             Tab::Roles => {
                 self.role_draft.is_some()
                     || self.template_picker.is_some()
@@ -1860,7 +2128,16 @@ impl App {
             transparency::apply(level)
         };
         let (text, kind) = match outcome {
-            Outcome::Applied => (format!("Transparency {level}%"), MsgKind::Ok),
+            Outcome::Applied => {
+                let text = if level == 0 {
+                    "Transparency 0% (terminal opacity restored)".to_string()
+                } else if self.keep_terminal_on_exit {
+                    format!("Transparency {level}% (permanent in terminal · F12 to change)")
+                } else {
+                    format!("Transparency {level}% (fmx only · restores on exit · F12 to keep)")
+                };
+                (text, MsgKind::Ok)
+            }
             Outcome::Manual => (
                 format!("Transparency {level}% — set the opacity in your terminal."),
                 MsgKind::Info,

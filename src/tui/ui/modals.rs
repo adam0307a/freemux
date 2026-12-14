@@ -1149,16 +1149,28 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
             Style::default().fg(th().accent_cyan),
         ),
         if in_wt {
-            Span::styled(
-                "  ·  Windows Terminal live sync",
-                Style::default().fg(th().ok),
-            )
+            Span::styled("  ·  Windows Terminal", Style::default().fg(th().ok))
         } else {
             Span::styled(
-                "  ·  WT_SESSION not set (saves pref & clears TUI bg)",
+                "  ·  WT_SESSION not set",
                 Style::default().fg(th().text_muted),
             )
         },
+        Span::styled("  ·  On exit: ", Style::default().fg(th().dim)),
+        Span::styled(
+            if modal.draft_keep_on_exit {
+                "Keep"
+            } else {
+                "Restore"
+            },
+            Style::default()
+                .fg(if modal.draft_keep_on_exit {
+                    th().warn
+                } else {
+                    th().accent_cyan
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
     ]);
     frame.render_widget(Paragraph::new(bar), rows[0]);
 
@@ -1172,13 +1184,14 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
 
     if left_inner.width > 8 && left_inner.height >= 6 {
         let form_rows = Layout::vertical([
-            Constraint::Length(1), // Path
-            Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Opacity
-            Constraint::Length(1), // Stretch
-            Constraint::Length(1), // Spacer
-            Constraint::Length(2), // Hints
-            Constraint::Min(1),    // Error / help
+            Constraint::Length(1), // 0: Path
+            Constraint::Length(1), // 1: Spacer
+            Constraint::Length(1), // 2: Opacity
+            Constraint::Length(1), // 3: Stretch
+            Constraint::Length(1), // 4: On Exit
+            Constraint::Length(1), // 5: Spacer
+            Constraint::Length(2), // 6: Hints
+            Constraint::Min(1),    // 7: Error / help
         ])
         .split(left_inner);
 
@@ -1232,19 +1245,52 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
             form_rows[3],
         );
 
+        let keep_focused = modal.focus == WallpaperFocus::KeepOnExit;
+        let keep_label = if modal.draft_keep_on_exit {
+            "◀ Keep in terminal ▶"
+        } else {
+            "◀ Restore terminal (fmx only) ▶"
+        };
+        let keep_line = Line::from(vec![
+            Span::styled(
+                format!("{:<LABEL_W$}", "On Exit"),
+                label_style(keep_focused),
+            ),
+            Span::styled(
+                keep_label,
+                Style::default()
+                    .fg(if modal.draft_keep_on_exit {
+                        th().warn
+                    } else {
+                        th().accent_cyan
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  (←/→ · Ctrl+K)", Style::default().fg(th().dim)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(keep_line).style(row_style(keep_focused)),
+            form_rows[4],
+        );
+
         let hints = vec![
             Line::from(vec![
                 Span::styled(
-                    " Ctrl+D / d ",
+                    " Ctrl+D ",
                     Style::default()
                         .fg(th().ink_dark)
                         .bg(th().accent_cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(" Desktop  ", Style::default().fg(th().text_muted)),
                 Span::styled(
-                    " Desktop Wallpaper   ",
-                    Style::default().fg(th().text_muted),
+                    " Ctrl+K ",
+                    Style::default()
+                        .fg(th().ink_dark)
+                        .bg(th().accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(" On-exit  ", Style::default().fg(th().text_muted)),
                 Span::styled(
                     " x ",
                     Style::default()
@@ -1273,7 +1319,7 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
                 Span::styled(" revert", Style::default().fg(th().text_muted)),
             ]),
         ];
-        frame.render_widget(Paragraph::new(hints), form_rows[5]);
+        frame.render_widget(Paragraph::new(hints), form_rows[6]);
 
         let footer_msg = if let Some(err) = &modal.error {
             Line::from(vec![
@@ -1283,15 +1329,20 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
                 ),
                 Span::styled(err.clone(), Style::default().fg(th().err)),
             ])
+        } else if modal.draft_keep_on_exit {
+            Line::from(Span::styled(
+                " Permanent: wallpaper & F10 opacity stay in Windows Terminal after fmx exits.",
+                Style::default().fg(th().warn),
+            ))
         } else {
             Line::from(Span::styled(
-                " Supported: .png, .jpg, .jpeg, .webp, .gif, .bmp",
+                " Temporary (default): Windows Terminal restores its original look when fmx exits.",
                 Style::default().fg(th().dim),
             ))
         };
         frame.render_widget(
             Paragraph::new(footer_msg).wrap(Wrap { trim: true }),
-            form_rows[6],
+            form_rows[7],
         );
     }
 
@@ -1373,5 +1424,286 @@ pub(super) fn draw_wallpaper_modal(frame: &mut Frame, area: Rect, app: &mut App)
                 .collect();
             frame.render_widget(Paragraph::new(list_lines), gallery_inner);
         }
+    }
+}
+
+pub(super) fn draw_backend_picker(frame: &mut Frame, area: Rect, app: &mut App) {
+    if app.backend_picker.is_none() || area.width < 24 || area.height < 8 {
+        app.hits.backend_picker = None;
+        app.hits.backend_picker_box = None;
+        return;
+    }
+    let w = area.width.saturating_sub(6).clamp(44, 70).min(area.width);
+    let h = area.height.saturating_sub(4).clamp(13, 22).min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    app.hits.backend_picker_box = Some(popup);
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().border_dim))
+        .padding(Padding::new(2, 2, 1, 1))
+        .style(Style::default().bg(th().bg_surface).fg(th().text));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+    if inner.width < 12 || inner.height < 6 {
+        app.hits.backend_picker = None;
+        return;
+    }
+
+    let (header_rect, search_rect, list_rect, hint_rect) = if inner.height >= 9 {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        (chunks[0], chunks[2], chunks[4], Some(chunks[6]))
+    } else {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        (chunks[0], chunks[1], chunks[2], Some(chunks[3]))
+    };
+
+    // Header row: "Select backend" left, "esc" right.
+    let hw = header_rect.width as usize;
+    let title = "Select backend";
+    let esc_label = "esc";
+    let header_pad = hw.saturating_sub(title.chars().count() + esc_label.chars().count());
+    let header_line = Line::from(vec![
+        Span::styled(
+            title,
+            Style::default()
+                .fg(th().text)
+                .bg(th().bg_surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ".repeat(header_pad), Style::default().bg(th().bg_surface)),
+        Span::styled(esc_label, Style::default().fg(th().dim).bg(th().bg_surface)),
+    ]);
+    frame.render_widget(Paragraph::new(header_line), header_rect);
+
+    let (query, selected_idx, search_visible, cursor_col) = {
+        let modal = app.backend_picker.as_ref().expect("checked");
+        let sw = search_rect.width as usize;
+        let q = modal.search.value().to_string();
+        let offset = modal.search.scroll_offset(sw);
+        let col = modal.search.cursor().saturating_sub(offset) as u16;
+        let vis = modal.search.visible(offset, sw);
+        (q, modal.selected, vis, col)
+    };
+    let search_line = if query.is_empty() {
+        Line::from(Span::styled(
+            truncate_end("Search", search_rect.width as usize),
+            Style::default().fg(th().dim).bg(th().bg_surface),
+        ))
+    } else {
+        Line::from(Span::styled(
+            search_visible,
+            Style::default().fg(th().text).bg(th().bg_surface),
+        ))
+    };
+    frame.render_widget(
+        Paragraph::new(search_line).style(Style::default().bg(th().bg_surface)),
+        search_rect,
+    );
+    frame.set_cursor_position((
+        search_rect
+            .x
+            .saturating_add(cursor_col.min(search_rect.width.saturating_sub(1))),
+        search_rect.y,
+    ));
+
+    let rows = build_backend_picker_rows(&app.backends, &query);
+    let selected_line = rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                BackendPickerRow::Backend { item_idx, .. } if *item_idx == selected_idx
+            )
+        })
+        .unwrap_or(0);
+    let visible = list_rect.height as usize;
+    if visible > 0
+        && let Some(modal) = app.backend_picker.as_mut()
+    {
+        if selected_line == 1 && matches!(rows.first(), Some(BackendPickerRow::Heading(_))) {
+            modal.scroll = 0;
+        } else if selected_line < modal.scroll {
+            modal.scroll = selected_line;
+        } else if selected_line >= modal.scroll + visible {
+            modal.scroll = selected_line + 1 - visible;
+        }
+        modal.scroll = modal.scroll.min(rows.len().saturating_sub(visible));
+    }
+    let scroll = app.backend_picker.as_ref().map(|m| m.scroll).unwrap_or(0);
+    app.hits.backend_picker = Some(list_rect);
+
+    let list_w = list_rect.width as usize;
+    let active_backend = app.effective_backend();
+    let now = crate::quota::now_unix();
+    let mut rendered: Vec<Line> = Vec::with_capacity(visible);
+
+    if rows.is_empty() {
+        rendered.push(Line::from(Span::styled(
+            truncate_end("No backends match your search.", list_w),
+            Style::default().fg(th().dim).bg(th().bg_surface),
+        )));
+    } else {
+        for row in rows.iter().skip(scroll).take(visible) {
+            match row {
+                BackendPickerRow::Heading(heading) => {
+                    let color = if *heading == "Ready" {
+                        th().accent_alt
+                    } else {
+                        th().text_muted
+                    };
+                    let text = truncate_end(heading, list_w);
+                    let pad = list_w.saturating_sub(text.chars().count());
+                    rendered.push(Line::from(vec![
+                        Span::styled(
+                            text,
+                            Style::default()
+                                .fg(color)
+                                .bg(th().bg_surface)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ".repeat(pad), Style::default().bg(th().bg_surface)),
+                    ]));
+                }
+                BackendPickerRow::Spacer => {
+                    rendered.push(Line::from(Span::styled(
+                        " ".repeat(list_w),
+                        Style::default().bg(th().bg_surface),
+                    )));
+                }
+                BackendPickerRow::Backend {
+                    backend_idx,
+                    item_idx,
+                } => {
+                    let info = &app.backends[*backend_idx];
+                    let is_selected = *item_idx == selected_idx;
+                    let is_active = active_backend == Some(info.backend);
+                    let dot = if is_active { "● " } else { "  " };
+                    let (badge, badge_color) = if info.available {
+                        match &info.quota {
+                            Some(q) => (
+                                crate::quota::display::cell(q, now),
+                                quota_color(crate::quota::effective_level(q, now)),
+                            ),
+                            None => ("Ready".to_string(), th().ok),
+                        }
+                    } else {
+                        ("Missing".to_string(), th().dim)
+                    };
+                    let badge_budget = list_w.saturating_sub(8);
+                    let badge_trim = truncate_end(&badge, badge_budget);
+                    let badge_len = badge_trim.chars().count();
+                    let name_budget = list_w.saturating_sub(2 + badge_len + 2);
+                    let name = truncate_end(info.backend.as_str(), name_budget);
+                    let used = 2 + name.chars().count() + badge_len + 1;
+                    let pad = list_w.saturating_sub(used);
+
+                    if is_selected {
+                        let sel_style = Style::default()
+                            .bg(th().accent)
+                            .fg(th().ink_dark)
+                            .add_modifier(Modifier::BOLD);
+                        rendered.push(Line::from(vec![
+                            Span::styled(dot, sel_style),
+                            Span::styled(name, sel_style),
+                            Span::styled(" ".repeat(pad), Style::default().bg(th().accent)),
+                            Span::styled(
+                                badge_trim,
+                                Style::default().bg(th().accent).fg(th().ink_dark),
+                            ),
+                            Span::styled(" ", Style::default().bg(th().accent)),
+                        ]));
+                    } else {
+                        let name_fg = if is_active || info.available {
+                            th().text
+                        } else {
+                            th().dim
+                        };
+                        let dot_fg = if is_active { th().ok } else { th().dim };
+                        rendered.push(Line::from(vec![
+                            Span::styled(dot, Style::default().fg(dot_fg).bg(th().bg_surface)),
+                            Span::styled(
+                                name,
+                                Style::default()
+                                    .fg(name_fg)
+                                    .bg(th().bg_surface)
+                                    .add_modifier(bold_if(is_active)),
+                            ),
+                            Span::styled(" ".repeat(pad), Style::default().bg(th().bg_surface)),
+                            Span::styled(
+                                badge_trim,
+                                Style::default().fg(badge_color).bg(th().bg_surface),
+                            ),
+                            Span::styled(" ", Style::default().bg(th().bg_surface)),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(rendered).style(Style::default().bg(th().bg_surface)),
+        list_rect,
+    );
+
+    if let Some(h_rect) = hint_rect {
+        let hint = Line::from(vec![
+            Span::styled(
+                "↑↓ ",
+                Style::default()
+                    .fg(th().text)
+                    .bg(th().bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "select   ",
+                Style::default().fg(th().dim).bg(th().bg_surface),
+            ),
+            Span::styled(
+                "Enter ",
+                Style::default()
+                    .fg(th().text)
+                    .bg(th().bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "switch   ",
+                Style::default().fg(th().dim).bg(th().bg_surface),
+            ),
+            Span::styled(
+                "Esc ",
+                Style::default()
+                    .fg(th().text)
+                    .bg(th().bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("close", Style::default().fg(th().dim).bg(th().bg_surface)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().bg(th().bg_surface)),
+            h_rect,
+        );
     }
 }

@@ -16,6 +16,7 @@ fn long_activity_entry_wraps_to_at_most_three_rows() {
     assert!(rows.iter().all(|r| r.chars().count() <= 12), "{rows:?}");
 }
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc;
@@ -45,6 +46,7 @@ fn render(app: &mut App, width: u16, height: u16) -> String {
 fn run_form_widens_on_a_wide_terminal() {
     let mut app = test_app();
     app.tab = Tab::Run;
+    app.run_options_open = true;
     let value = "E:/a/folder/whose/name/is/long/enough/END";
     app.cwd = TextInput::new(value);
     assert!(render(&mut app, 160, 45).contains(value));
@@ -136,6 +138,7 @@ fn question_panel_shows_tabs_options_and_hints() {
 fn run_form_explains_the_selected_permission() {
     let mut app = test_app();
     app.tab = Tab::Run;
+    app.run_options_open = true;
     app.backend_idx = 1; // opencode
     let screen = rows(&render(&mut app, 120, 36), 120).join("\n");
     assert!(screen.contains("reads only"), "{screen}");
@@ -295,6 +298,7 @@ fn renders_every_tab() {
 fn run_tab_shows_form_and_panes() {
     let mut app = test_app();
     app.tab = Tab::Run;
+    app.run_options_open = true;
     let text = render(&mut app, 120, 40);
     for needle in [
         "Role",
@@ -306,10 +310,128 @@ fn run_tab_shows_form_and_panes() {
         "Session",
         "Prompt",
         "Activity",
-        "Result",
+        "Chat",
     ] {
         assert!(text.contains(needle), "missing {needle}");
     }
+}
+
+#[test]
+fn focused_chat_is_default_shows_options_badge_and_renders_multiple_turns() {
+    let mut app = test_app();
+    assert_eq!(app.tab, Tab::Run);
+    assert!(!app.run_options_open);
+
+    let welcome = render(&mut app, 120, 36);
+    assert!(welcome.contains("F5 Options"), "{welcome}");
+    assert!(welcome.contains("Run Options"), "{welcome}");
+    assert!(!welcome.contains("Worktree        off"));
+
+    for (prompt, answer, backend, sid) in [
+        (
+            "first question",
+            "first answer",
+            BackendKind::Opencode,
+            "s1",
+        ),
+        (
+            "second question",
+            "second answer",
+            BackendKind::Deepseek,
+            "s2",
+        ),
+    ] {
+        app.active = Some(crate::tui::app::ActiveRun {
+            label: backend.to_string(),
+            backend,
+            prompt: prompt.to_string(),
+            started: std::time::Instant::now(),
+            cancel_requested: false,
+        });
+        app.handle_run_event(RunEvent::Finished(Box::new(Ok(RunResult {
+            status: "success".to_string(),
+            backend,
+            agent: None,
+            model: None,
+            result: answer.to_string(),
+            session_id: Some(sid.to_string()),
+            exit_code: Some(0),
+            execution_time_ms: 900,
+            stderr_excerpt: None,
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
+        }))));
+    }
+
+    let chat = render(&mut app, 120, 36);
+    for needle in [
+        "Chat · 2 turns",
+        "first question",
+        "first answer",
+        "second question",
+        "second answer",
+    ] {
+        assert!(chat.contains(needle), "missing {needle} in:\n{chat}");
+    }
+}
+
+#[test]
+fn mascot_stays_visible_after_run_and_resizes_with_f9() {
+    use crossterm::event::KeyCode;
+
+    let mut app = test_app();
+    // Test on a standard 120x25 terminal height where the old clamp broke F9 Large.
+    let s_normal = render(&mut app, 120, 25);
+    assert!(s_normal.contains("F9 mascot"), "{s_normal}");
+    assert!(s_normal.contains("/ cmd"), "{s_normal}");
+    assert!(app.mascot.size_fits(), "Normal mascot should fit at 120x25");
+
+    app.handle_key(crossterm::event::KeyEvent::from(KeyCode::F(9))); // Normal -> Large
+    let s_large = render(&mut app, 120, 25);
+    assert!(app.mascot.size_fits(), "Large mascot should fit on Welcome");
+    assert_ne!(s_normal, s_large, "F9 should visibly resize the mascot");
+
+    app.handle_key(crossterm::event::KeyEvent::from(KeyCode::F(9))); // Large -> Small
+    let s_small = render(&mut app, 120, 25);
+    assert!(app.mascot.size_fits(), "Small mascot should fit on Welcome");
+    assert_ne!(s_large, s_small);
+
+    // After an AI turn finishes, the mascot remains placed in the Chat panel and still resizes.
+    app.handle_key(crossterm::event::KeyEvent::from(KeyCode::F(9))); // Small -> Normal
+    app.active = Some(crate::tui::app::ActiveRun {
+        label: "opencode".to_string(),
+        backend: BackendKind::Opencode,
+        prompt: "hi".to_string(),
+        started: std::time::Instant::now(),
+        cancel_requested: false,
+    });
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(RunResult {
+        status: "success".to_string(),
+        backend: BackendKind::Opencode,
+        agent: None,
+        model: None,
+        result: "hello!".to_string(),
+        session_id: None,
+        exit_code: Some(0),
+        execution_time_ms: 250,
+        stderr_excerpt: None,
+        fallback_from: None,
+        attempted_backends: Vec::new(),
+        worktree: None,
+    }))));
+
+    let after_normal = render(&mut app, 120, 25);
+    assert!(after_normal.contains("hello!"));
+    assert!(
+        app.mascot.size_fits(),
+        "Mascot should remain placed after run finishes"
+    );
+
+    app.handle_key(crossterm::event::KeyEvent::from(KeyCode::F(9))); // Normal -> Large
+    let after_large = render(&mut app, 120, 25);
+    assert!(app.mascot.size_fits());
+    assert_ne!(after_normal, after_large);
 }
 
 #[test]
@@ -692,6 +814,7 @@ fn session_picker_and_ide_ctx_show_kb_and_token_sizes() {
 
     app.session_picker = None;
     app.tab = Tab::Run;
+    app.run_options_open = true;
     app.ide_context = Some(crate::tui::app::AttachedIdeContext {
         ide_label: "Claude".to_string(),
         short_id: "abcd1234".to_string(),
@@ -719,6 +842,7 @@ fn mouse_drag_selects_within_pane_and_auto_copies_on_release() {
 
     let mut app = test_app();
     app.tab = Tab::Run;
+    app.run_options_open = true;
     app.activity.push(crate::tui::app::ActivityLine {
         kind: ActivityKind::Text,
         text: "Turkish ok: şğüöçıİ hello world".to_string(),
@@ -844,6 +968,8 @@ fn wallpaper_modal_renders_controls() {
     assert!(text.contains("Image Path"), "{text}");
     assert!(text.contains("Opacity"), "{text}");
     assert!(text.contains("Stretch Mode"), "{text}");
+    assert!(text.contains("On Exit"), "{text}");
+    assert!(text.contains("Restore terminal"), "{text}");
     assert!(text.contains("Quick Pick"), "{text}");
 }
 
@@ -869,4 +995,28 @@ fn prompt_box_is_transparent_with_wallpaper_and_opacity() {
         assert_eq!(buf[(4, prompt_y)].bg, Color::Reset);
         assert_eq!(buf[(30, prompt_y + 2)].bg, Color::Reset);
     }
+}
+
+#[test]
+fn slash_menu_and_backend_picker_render_cleanly() {
+    let mut app = test_app();
+    app.tab = Tab::Run;
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+
+    let slash_text = render(&mut app, 120, 34);
+    assert!(slash_text.contains("/backend"), "{slash_text}");
+    assert!(slash_text.contains("Switch backend"), "{slash_text}");
+    assert!(app.hits.slash_menu.is_some());
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let modal_text = render(&mut app, 120, 34);
+    assert!(modal_text.contains("Select backend"), "{modal_text}");
+    assert!(modal_text.contains("Search"), "{modal_text}");
+    assert!(
+        modal_text.contains("Ready") || modal_text.contains("Not installed"),
+        "{modal_text}"
+    );
+    assert!(modal_text.contains("esc"), "{modal_text}");
+    assert!(app.hits.backend_picker.is_some());
 }

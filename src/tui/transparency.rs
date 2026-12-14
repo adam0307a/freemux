@@ -4,7 +4,11 @@
 //! cells on the terminal default, and under Windows Terminal also writes the
 //! matching `opacity` into the running profile.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -349,6 +353,129 @@ pub fn save(level: u8) {
     }
 }
 
+/// Read whether terminal appearance changes should persist after `fmx` exits (`false` by default).
+pub fn load_keep_on_exit_from(path: &Path) -> bool {
+    std::fs::read_to_string(path).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Persist the terminal keep-on-exit preference to `path`.
+pub fn save_keep_on_exit_to(path: &Path, keep: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, if keep { "true\n" } else { "false\n" })
+}
+
+/// Load keep-on-exit preference from `~/.freemux/terminal_keep_on_exit` (`false` by default).
+pub fn load_keep_on_exit() -> bool {
+    state_path("terminal_keep_on_exit")
+        .map(|p| load_keep_on_exit_from(&p))
+        .unwrap_or(false)
+}
+
+/// Save keep-on-exit preference to `~/.freemux/terminal_keep_on_exit`, ignoring I/O errors.
+pub fn save_keep_on_exit(keep: bool) {
+    if let Some(path) = state_path("terminal_keep_on_exit") {
+        let _ = save_keep_on_exit_to(&path, keep);
+    }
+}
+
+/// Restore the Windows Terminal opacity only if freemux previously modified it.
+pub fn restore_profile_if_needed() -> Outcome {
+    if !state_path("transparency_original").is_some_and(|p| p.exists()) {
+        return Outcome::Manual;
+    }
+    apply(0)
+}
+
+/// Discard captured pre-freemux opacity baseline so the next launch snapshots the kept state.
+pub fn discard_saved_originals() {
+    if let Some(path) = state_path("transparency_original")
+        && path.exists()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Tracks active TUI instances so terminal appearance is only restored when the last instance exits.
+pub struct TuiSessionGuard {
+    dir: PathBuf,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl TuiSessionGuard {
+    pub fn acquire() -> Option<Self> {
+        Self::acquire_in(state_path("tui_sessions")?)
+    }
+
+    pub fn acquire_in(dir: PathBuf) -> Option<Self> {
+        std::fs::create_dir_all(&dir).ok()?;
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{}-{seq}.lock", std::process::id()));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(Self {
+            dir,
+            path,
+            file: Some(file),
+        })
+    }
+
+    /// Release this session lock and return `true` if no other live TUI session remains.
+    pub fn release_and_is_last(mut self) -> bool {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+        let mut other_alive = false;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                if entry_path == self.path
+                    || entry_path.extension().and_then(|e| e.to_str()) != Some("lock")
+                {
+                    continue;
+                }
+                let stale = {
+                    if let Ok(probe) = OpenOptions::new().read(true).write(true).open(&entry_path) {
+                        match probe.try_lock() {
+                            Err(TryLockError::WouldBlock) => {
+                                other_alive = true;
+                                false
+                            }
+                            Ok(()) => true,
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if stale {
+                    let _ = std::fs::remove_file(&entry_path);
+                }
+            }
+        }
+        !other_alive
+    }
+}
+
+impl Drop for TuiSessionGuard {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +598,55 @@ mod tests {
     #[test]
     fn reads_the_default_profile() {
         assert_eq!(default_profile(&settings("")).as_deref(), Some(GUID));
+    }
+
+    #[test]
+    fn keep_on_exit_defaults_false_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal_keep_on_exit");
+        assert!(!load_keep_on_exit_from(&path));
+
+        save_keep_on_exit_to(&path, true).unwrap();
+        assert!(load_keep_on_exit_from(&path));
+
+        save_keep_on_exit_to(&path, false).unwrap();
+        assert!(!load_keep_on_exit_from(&path));
+    }
+
+    #[test]
+    fn tui_session_guard_tracks_multiple_instances_and_prunes_stale_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("tui_sessions");
+
+        let g1 = TuiSessionGuard::acquire_in(sessions_dir.clone()).unwrap();
+        let g2 = TuiSessionGuard::acquire_in(sessions_dir.clone()).unwrap();
+        assert!(!g1.release_and_is_last());
+
+        let stale = sessions_dir.join("999999-stale.lock");
+        std::fs::write(&stale, "").unwrap();
+        assert!(g2.release_and_is_last());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn keep_exit_commits_new_opacity_baseline_so_later_temporary_session_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let state = dir.path().join("transparency_original");
+        let original = settings("");
+        std::fs::write(&file, &original).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        // Session 1: set opacity 70% (transparency 30), then exit in Keep mode -> discard baseline.
+        apply_to(&file, &state, GUID, 30).unwrap();
+        assert_eq!(get_opacity(&read(), GUID), Some(Some("70".into())));
+        std::fs::remove_file(&state).unwrap();
+
+        // Session 2: terminal starts at opacity 70; change to 50, then exit in Temporary mode.
+        apply_to(&file, &state, GUID, 50).unwrap();
+        assert_eq!(get_opacity(&read(), GUID), Some(Some("50".into())));
+        apply_to(&file, &state, GUID, 0).unwrap();
+        assert_eq!(get_opacity(&read(), GUID), Some(Some("70".into())));
+        assert!(!state.exists());
     }
 }

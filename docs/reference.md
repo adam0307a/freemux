@@ -6,7 +6,7 @@
 | --- | --- |
 | **`F1` Backends** | All ten CLIs with `ready`/`missing` status, a live **Quota** column (5h/7d usage bars, credit balance, `exhausted`/`low` levels and reset times), how each npm/Desktop shim was resolved, skill status, and the exact command. `r` re-detects and refreshes quota, `Q` toggles quota lookups on/off (`~/.freemux/quota`), `s` opens the interactive Skill Manager (`SKILL.md` installer), `Enter` sends the backend straight to the Run form. |
 | **`F2` Roles** | Optional reusable roles from `freemux.toml` plus a scrollable detail pane. `Enter` loads into Run, `n` creates a role, `t` adds from built-in templates, `i` imports `.md` agent files/folders, `e` edits, `d` deletes. |
-| **`F3` Run** | Form (`Role`, `Backend`, `Chain`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, `Memory`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
+| **`F3` Run** | Focused multi-turn **Chat** opened by default on startup, showing all turns in the active `[MUX]` thread (`▸ You` + `◆ <backend>`), live **Activity** during runs, a large `Prompt` input, and a collapsible left-hand **Run Options** drawer (`F5` / `Ctrl+P` / clickable `F5 Options ▸` pill) for `Role`, `Backend`, `Chain`, `Model`, `Permission`, `Worktree`, `Cwd`, `Files`, `Session`, `IDE Ctx`, and `Memory`. |
 | **`F4` History** | Every run in the session with status, elapsed time, and `session_id`. `s` continues the conversation in Run, `w` exports the result to Markdown. |
 
 ### Key Bindings
@@ -17,17 +17,19 @@
 | `Tab` / `Shift+Tab` / `↑` `↓` | Move between fields (inside multi-line `Prompt`, `↑` `↓` move the cursor) |
 | `Tab` / `Shift+Tab` (on `F2 Roles`, `F4 History`) | Switch between the list and detail panes |
 | `←` `→` or `Space` | Cycle selector fields (`Role`, `Backend`, `Permission`, `Memory`) |
+| `/` (in `Prompt`) | Open slash commands autocomplete (`/backend`, `/backend <name>`, `/options`, `/session`, `/theme`, `/wallpaper`, `/worktree`, `/new`, `/clear`); `/backend` opens a centered searchable `Select backend` modal |
 | `@` (in `Files` or `Prompt`) | Open fuzzy file & image picker for `Cwd` (`[IMG]` badges, `↑` `↓` / mouse scroll, `Enter`/`Tab` attach) |
 | `Ctrl+G` | Open **Attach IDE Session** picker (IDE, `freemux` and agent CLI sessions; only sources found on this machine are listed) — `F2` filter source, `F3`/`Ctrl+O` cycle `Chat only` → `Full trace` → `Full history` (nothing cut; can be very large — CLI: `--history`), `F4` toggle grouping by project vs newest first, `Enter` attach with 0 IDE credits |
 | `Ctrl+N` | Start a fresh `[MUX]` thread |
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
-| `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
+| `Enter` (in `Prompt`) / `Ctrl+R` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
+| `F5` / `Ctrl+P` (or click `F5 Options ▸`) | Show / hide the left-hand **Run Options** drawer (`~/.freemux/run_options`; `Esc` inside drawer fields also closes it) |
 | `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
 | `s` (on `F1 Backends`) | Open **Skill Manager** (`Enter`/`i` install, `a` install all detected, `x` remove `skills/freemux/SKILL.md`) |
 | `F8` | Show / hide agent **thinking** (dim italic `∴` lines in Activity — OpenCode/Kilo, Claude Code, Cline, Codex, DeepSeek) |
 | `F7` / `Ctrl+T` | Open **Theme Picker** across **22 themes** (`↑↓`/wheel live preview, `Enter` apply & save to `~/.freemux/theme`, `Esc` revert) |
-| `F10` / `Shift+F10` | **Transparency** in 10% steps (0–100%, saved to `~/.freemux/transparency`). Under Windows Terminal freemux also writes the profile's `opacity` to `settings.json` (backup: `settings.json.freemux-backup`, restored at 0%). |
-| `F12` / `Ctrl+B` (`F11` alias) | Open **Wallpaper** configurator (`~/.freemux/wallpaper`): paste/drop an image path, pick from recent images, adjust opacity (5–100%) and stretch mode, or toggle Windows Desktop wallpaper (`desktopWallpaper`). Under Windows Terminal updates the profile's `backgroundImage` keys live (originals saved in `~/.freemux/wallpaper_original` and restored on clear). On other terminal emulators freemux clears its canvas cells (`Color::Reset`) so the emulator's own configured background image shows through. |
+| `F10` / `Shift+F10` | **Transparency** in 10% steps (0–100%, saved to `~/.freemux/transparency`). Under Windows Terminal freemux updates the profile's `opacity` while `fmx` is open and automatically restores the original value when the last `fmx` exits (backup: `settings.json.freemux-backup`; re-applied automatically on next launch, or opt into keeping it permanently via `On Exit` / `Ctrl+K` in `F12`). |
+| `F12` / `Ctrl+B` (`F11` alias) | Open **Wallpaper & Terminal Persistence** configurator (`~/.freemux/wallpaper`): paste/drop an image path, pick from recent images, adjust opacity (5–100%), stretch mode, Windows Desktop wallpaper (`desktopWallpaper`), or **`On Exit`** (`Ctrl+K` — **Restore terminal (fmx only)** by default, or **Keep in terminal** to stay permanently after exit). Under Windows Terminal updates `backgroundImage` keys live and restores originals automatically when the last `fmx` closes (unless set to Keep). |
 | `Ctrl+X` / `Esc` × 2 | Cancel the active run (terminates the full process tree) |
 | Agent questions | When an **OpenCode / Kilo** agent calls its `question` tool, a panel opens over the TUI: `Tab`/`←→` switch questions, `↑↓` or `1-9` pick, `Enter` confirm, `Esc` dismiss. Waiting for your answer does not count toward the run timeout. |
 | `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |

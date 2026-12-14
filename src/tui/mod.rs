@@ -110,6 +110,7 @@ pub async fn run(
     if crate::quota::is_enabled() {
         crate::quota::enable_background_refresh();
     }
+    let session_guard = transparency::TuiSessionGuard::acquire();
     spawn_quota_forwarder(run_tx.clone());
     let mut app = App::new(cfg, run_tx);
     if crate::quota::is_enabled() {
@@ -118,7 +119,7 @@ pub async fn run(
     if let Some(attach) = startup_attach {
         app.apply_startup_attach(attach);
     }
-    app.apply_startup_wallpaper(startup_wallpaper.as_deref());
+    app.apply_startup_terminal_appearance(startup_wallpaper.as_deref());
 
     let result = event_loop(&mut terminal, &mut app, &mut term_rx, &mut run_rx).await;
 
@@ -131,6 +132,19 @@ pub async fn run(
     )
     .ok();
     terminal.show_cursor().ok();
+
+    let is_last = session_guard
+        .map(transparency::TuiSessionGuard::release_and_is_last)
+        .unwrap_or(true);
+    if !cfg!(test) && is_last {
+        if app.keep_terminal_on_exit {
+            transparency::discard_saved_originals();
+            wallpaper::discard_saved_originals();
+        } else {
+            let _ = transparency::restore_profile_if_needed();
+            let _ = wallpaper::restore_profile_if_needed();
+        }
+    }
 
     result
 }

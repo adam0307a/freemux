@@ -12,8 +12,8 @@ mod widgets;
 use backends::draw_backends;
 use history::draw_history;
 use modals::{
-    draw_diff_modal, draw_question_panel, draw_session_picker, draw_skill_modal, draw_theme_modal,
-    draw_wallpaper_modal,
+    draw_backend_picker, draw_diff_modal, draw_question_panel, draw_session_picker,
+    draw_skill_modal, draw_theme_modal, draw_wallpaper_modal,
 };
 use roles::{draw_import_modal, draw_role_editor, draw_roles, draw_template_picker};
 pub(crate) use run::TIPS;
@@ -32,8 +32,8 @@ pub(in crate::tui::ui) use ratatui::widgets::{
 
 pub(in crate::tui::ui) use super::activity::ActivityKind;
 pub(in crate::tui::ui) use super::app::{
-    App, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
-    WallpaperFocus,
+    App, BackendPickerRow, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget, RoleField,
+    RunFocus, Tab, WallpaperFocus, build_backend_picker_rows,
 };
 pub(in crate::tui::ui) use super::mascot;
 pub(in crate::tui::ui) use super::project::project_of;
@@ -112,6 +112,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Tab::History => draw_history(frame, rows[2], app),
         }
     }
+    if app.backend_picker.is_some() {
+        draw_backend_picker(frame, rows[2], app);
+    } else {
+        app.hits.backend_picker = None;
+        app.hits.backend_picker_box = None;
+    }
     if app.question.is_some() {
         draw_question_panel(frame, rows[2], app);
     }
@@ -120,7 +126,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     capture_screen_buffer(frame.buffer_mut(), &mut app.screen);
     // Drawn after the capture so it never ends up in copied text. `place` only
     // ran if the Run tab drew its Activity panel; popups take precedence.
-    if app.question.is_none() && app.hits.file_picker.is_none() {
+    if app.question.is_none()
+        && app.backend_picker.is_none()
+        && app.hits.file_picker.is_none()
+        && app.hits.slash_menu.is_none()
+    {
         let working = app.active.is_some();
         app.mascot
             .render(frame.buffer_mut(), rows[2], working, mascot_palette());
@@ -331,6 +341,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("Tab", "section"),
             ("↑↓", "gallery"),
             ("←→", "opacity/fit"),
+            ("Ctrl+K", "on exit"),
             ("Ctrl+D", "desktop"),
             ("x", "clear"),
             ("Enter", "save"),
@@ -363,6 +374,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("F4", "project/time"),
             ("Enter", "attach"),
             ("Tab", "preview"),
+            ("Esc", "close"),
+        ]
+    } else if app.backend_picker.is_some() {
+        &[
+            ("type", "search"),
+            ("↑↓", "select"),
+            ("Enter", "switch"),
             ("Esc", "close"),
         ]
     } else {
@@ -431,6 +449,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("type", "filter"),
                         ("Esc", "close"),
                     ]
+                } else if app.slash_menu.is_some() {
+                    &[
+                        ("↑↓", "select"),
+                        ("Enter/Tab", "run command"),
+                        ("Esc", "close"),
+                    ]
                 } else if app.active.is_some() {
                     if app.is_esc_interrupt_armed() {
                         &[
@@ -459,36 +483,53 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Enter", "run"),
                         ("F6", "review diff"),
                         ("Ctrl+Y", "copy path"),
-                        ("Alt+↑", "last prompt"),
-                        ("Ctrl+N", "new thread"),
+                        ("Ctrl+N", "new"),
+                        ("F9", "mascot"),
                         ("F7", "theme"),
+                        ("F12", "wallpaper"),
                     ]
                 } else if matches!(
                     app.run_focus,
                     RunFocus::Field(FieldId::Files | FieldId::Prompt)
                 ) {
-                    &[
-                        ("Enter", "run"),
-                        ("Shift+Enter/Ctrl+J", "newline"),
-                        ("@", "file"),
-                        ("Alt+↑", "last"),
-                        ("Ctrl+G", "session"),
-                        ("Ctrl+N", "new thread"),
-                        ("F8", "thinking"),
-                        ("F9", "mascot"),
-                        ("F7", "theme"),
-                        ("F12", "wallpaper"),
-                    ]
+                    if app.run_options_open {
+                        &[
+                            ("Enter", "run"),
+                            ("/", "cmd"),
+                            ("F5", "hide options"),
+                            ("@", "file"),
+                            ("Ctrl+G", "session"),
+                            ("Ctrl+N", "new"),
+                            ("F8", "thinking"),
+                            ("F9", "mascot"),
+                            ("F7", "theme"),
+                            ("F12", "wallpaper"),
+                        ]
+                    } else {
+                        &[
+                            ("Enter", "run"),
+                            ("/", "cmd"),
+                            ("F5", "options"),
+                            ("@", "file"),
+                            ("Ctrl+G", "session"),
+                            ("Ctrl+N", "new"),
+                            ("F8", "thinking"),
+                            ("F9", "mascot"),
+                            ("F7", "theme"),
+                            ("F12", "wallpaper"),
+                            ("Alt+↑", "last"),
+                        ]
+                    }
                 } else {
                     &[
                         ("Tab/↑↓", "field"),
                         ("←→", "cycle"),
+                        ("F5/Esc", "hide options"),
                         ("Ctrl+G", "session"),
-                        ("Ctrl+N", "new thread"),
+                        ("F9", "mascot"),
                         ("F7", "theme"),
                         ("F12", "wallpaper"),
                         ("Ctrl+R", "run"),
-                        ("Ctrl+Q", "quit"),
                     ]
                 }
             }

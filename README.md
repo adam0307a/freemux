@@ -9,7 +9,7 @@
 Download one ~12 MB Rust binary, run `fmx` (short for `freemux tui`), and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**.
 
 <img width="1917" height="1013" alt="image" src="https://github.com/user-attachments/assets/00ecd6b6-667d-4c7b-bf24-491bd324d2b3" />
-*`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` / `Ctrl+T` for 22 built-in themes, `F10` for transparency, or `F12` / `Ctrl+B` / `--wallpaper` for background images; live profile sync on Windows Terminal, canvas bg reset on other emulators).*
+*`freemux tui` opens directly into multi-turn **Chat** (press `F5` / `Ctrl+P` for Run Options, `F7` / `Ctrl+T` for 22 themes, `F10` for transparency, or `F12` / `Ctrl+B` / `--wallpaper` for background images).*
 
 ---
 

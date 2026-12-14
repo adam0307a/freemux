@@ -237,7 +237,7 @@ impl App {
         self.activity_back = 0;
         self.result = None;
         self.result_prompt = prompt.clone();
-        self.result_scroll = 0;
+        self.result_scroll = usize::MAX;
         self.partial_out.clear();
         self.partial_err.clear();
         self.push_activity(ActivityKind::Info, banner);
@@ -566,6 +566,12 @@ impl App {
         });
         let fb_notice = fallback_from.map(|orig| format!(" · fallback {orig}→{backend}"));
 
+        let wt_summary = worktree_diff.as_ref().map(|wt| {
+            format!(
+                "{} file(s) (+{} -{}) · F6 review & Apply",
+                wt.files_changed, wt.insertions, wt.deletions
+            )
+        });
         self.result = Some(RunResult {
             status: status.clone(),
             backend,
@@ -581,7 +587,18 @@ impl App {
             worktree: worktree_diff,
         });
         self.result_prompt = prompt.clone();
-        self.result_scroll = 0;
+        self.chat_turns.push(ChatTurn {
+            prompt: prompt.clone(),
+            backend: backend.to_string(),
+            model: model.clone(),
+            status: status.clone(),
+            elapsed_ms: Some(elapsed_ms),
+            session_id: session_id.clone(),
+            fallback_from,
+            worktree_summary: wt_summary,
+            result: text.clone(),
+        });
+        self.result_scroll = usize::MAX;
 
         if memory::should_record_turn(self.memory_mode, &status, &prompt, &text) {
             let cwd_now = self.effective_cwd().to_string_lossy().into_owned();

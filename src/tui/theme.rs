@@ -748,6 +748,26 @@ pub fn save_mascot_size(name: &str) {
     }
 }
 
+pub fn load_saved_run_options_open() -> Option<bool> {
+    let path = theme_file_path().map(|p| p.with_file_name("run_options"))?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" | "true" | "1" => Some(true),
+        "closed" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn save_run_options_open(open: bool) {
+    if let Some(path) = theme_file_path().map(|p| p.with_file_name("run_options")) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let val = if open { "open\n" } else { "closed\n" };
+        let _ = std::fs::write(path, val);
+    }
+}
+
 /// Loads a theme from an arbitrary file path, defaulting on missing/invalid content.
 pub fn load_theme_from(path: &Path) -> ThemeKind {
     std::fs::read_to_string(path)
