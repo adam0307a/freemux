@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Added
+- Focused multi-turn Chat UI as the default `fmx` / `freemux tui` launch view (`Tab::Run` with collapsible `F5` / `Ctrl+P` Run Options drawer persisted to `~/.freemux/run_options`, clickable `F5 Options ▸` pill, and chronological `▸ You` / `◆ <backend>` conversation stream).
+- OpenCode-style `/` slash command autocomplete popup above `Prompt` (`/backend`, `/backend <name>`, `/options`, `/session`, `/theme`, `/wallpaper`, `/worktree`, `/new`, `/clear`) and centered searchable `Select backend` modal grouped into `Ready` / `Not installed` with live quota badges, active `●` indicator, keyboard (`↑↓`, `Ctrl+P`/`Ctrl+N`, `Enter`, `Esc`), and mouse support.
+- Temporary-by-default Windows Terminal appearance lifecycle for `F10` transparency and `F12` wallpaper: automatically restores the user's pre-`fmx` terminal profile when the last `fmx` window exits (tracked via OS-locked `TuiSessionGuard` in `~/.freemux/tui_sessions/`) while remembering preferences for the next launch, plus an opt-in `On Exit` (`Ctrl+K`) toggle inside `F12` (`Restore terminal (fmx only)` vs. `Keep in terminal`).
+
+### Changed
+- Synced `skills/freemux/SKILL.md`, `docs/reference.md`, and `README.md` capability matrix (`stdin` prompt streaming, shared chain worktrees, wallpaper & persistence docs) and removed obsolete `docs/superpowers/plans/` artifacts.
+- Restored `F9 mascot`, `/ cmd`, and `F8 thinking` hints to the Run footer bar.
+
+### Fixed
+- Fixed mascot visibility after completed runs and `F9` (`Small` / `Normal` / `Large`) sizing on standard 25-row terminals.
+- Discarded stale `*_original` snapshots when exiting in `Keep in terminal` mode so subsequent temporary sessions capture and restore the terminal's actual pre-`fmx` appearance.
+- Logged background-thread panics to `~/.freemux/panic.log` without corrupting TUI raw mode, and surfaced `[worktree]` warnings when untracked file snapshot caps are exceeded.
+
 ## [0.5.1] - 2026-12-14
 
 ### Added
