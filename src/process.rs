@@ -250,6 +250,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
+    let mut truncated_notified = false;
 
     loop {
         match reader.read(&mut chunk).await {
@@ -275,12 +276,33 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
                             let _ = tx.send(event);
                         }
                     }
+
+                    if buf.len() >= max_bytes && data.len() > take && !truncated_notified {
+                        truncated_notified = true;
+                        notify_truncated(sink.as_ref(), is_stderr, max_bytes);
+                    }
+                } else if !truncated_notified {
+                    truncated_notified = true;
+                    notify_truncated(sink.as_ref(), is_stderr, max_bytes);
                 }
             }
             Err(_) => break,
         }
     }
     buf
+}
+
+fn notify_truncated(
+    sink: Option<&mpsc::UnboundedSender<ProcessEvent>>,
+    is_stderr: bool,
+    max_bytes: usize,
+) {
+    if let Some(tx) = sink {
+        let stream = if is_stderr { "stderr" } else { "stdout" };
+        let _ = tx.send(ProcessEvent::Stderr(format!(
+            "\n[freemux] {stream} output reached {max_bytes} bytes cap; further live output truncated.\n"
+        )));
+    }
 }
 
 /// Decode as much of `data` as is valid UTF-8, carrying an incomplete trailing
@@ -687,5 +709,23 @@ mod tests {
 
         assert_eq!(out.exit_code, Some(0));
         assert!(out.stdout.contains("done"), "stdout: {}", out.stdout);
+    }
+
+    #[tokio::test]
+    async fn read_capped_notifies_once_when_output_exceeds_cap() {
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = read_capped(std::io::Cursor::new(payload), 16, Some(tx), false).await;
+
+        assert_eq!(out, b"0123456789abcdef");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev, ProcessEvent::Stderr(msg) if msg.contains("further live output truncated")))
+            .collect();
+        assert_eq!(notices.len(), 1, "events={events:?}");
     }
 }

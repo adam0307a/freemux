@@ -155,6 +155,14 @@ async fn event_loop(
             maybe_run = run_rx.recv() => {
                 if let Some(event) = maybe_run {
                     app.handle_run_event(event);
+                    // Coalesce queued chunks into one redraw per burst during heavy streaming.
+                    let mut drained = 0usize;
+                    while drained < 63
+                        && let Ok(next) = run_rx.try_recv()
+                    {
+                        app.handle_run_event(next);
+                        drained += 1;
+                    }
                 }
             }
             _ = ticker.tick() => app.on_tick(),

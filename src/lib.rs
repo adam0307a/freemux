@@ -324,7 +324,7 @@ enum SkillAction {
     Install {
         /// Optional target IDs (agents, antigravity, claude, codex, gemini, opencode, kilo, cline, deepseek, copilot, kiro)
         targets: Vec<String>,
-        /// Install/update into all detected CLI & IDE skill directories
+        /// Install/update into all known CLI & IDE skill directories (even if not detected)
         #[arg(long)]
         all: bool,
         /// Install project-locally into <DIR>/.agents/skills/freemux/SKILL.md
@@ -356,7 +356,7 @@ pub enum Entry {
 }
 
 /// Shared entry point of the `freemux` and `fmx` binaries.
-pub async fn run(entry: Entry) -> Result<()> {
+pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
     init_tracing();
     let cli = match entry {
         Entry::Freemux => Cli::parse(),
@@ -377,11 +377,11 @@ pub async fn run(entry: Entry) -> Result<()> {
             no_quota,
         }) => {
             let mut backends = detect_all_backends();
-            let quota_enabled = !no_quota
-                && AppConfig::load(None)
-                    .map(|c| c.quota.enabled)
-                    .unwrap_or(true)
-                && crate::quota::is_enabled();
+            let (cfg_quota_enabled, config_warning) = match AppConfig::load(None) {
+                Ok(c) => (c.quota.enabled, None),
+                Err(err) => (true, Some(err.to_string())),
+            };
+            let quota_enabled = !no_quota && cfg_quota_enabled && crate::quota::is_enabled();
             if quota_enabled {
                 let ready: Vec<BackendKind> = backends
                     .iter()
@@ -395,11 +395,17 @@ pub async fn run(entry: Entry) -> Result<()> {
                 }
             }
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "backends": backends }))?
-                );
+                let mut payload = json!({ "backends": backends });
+                if let Some(warn) = config_warning {
+                    payload["config_warning"] = json!(warn);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
+                if let Some(warn) = config_warning {
+                    eprintln!(
+                        "[freemux doctor] warning: failed to load config (using defaults): {warn}"
+                    );
+                }
                 let now = crate::quota::now_unix();
                 println!(
                     "{:<10} {:<10} {:<22} {:<24} COMMAND",
@@ -538,7 +544,9 @@ pub async fn run(entry: Entry) -> Result<()> {
             }
             if result.status != "success" {
                 // A non-success status (e.g. `verify_failed`) can carry a worker exit code of 0.
-                std::process::exit(result.exit_code.filter(|c| *c != 0).unwrap_or(1));
+                return Ok(exit_code_from_i32(
+                    result.exit_code.filter(|c| *c != 0).unwrap_or(1),
+                ));
             }
         }
         Some(Commands::Parallel {
@@ -648,7 +656,7 @@ pub async fn run(entry: Entry) -> Result<()> {
                 );
             }
             if res.status != "success" {
-                std::process::exit(1);
+                return Ok(std::process::ExitCode::FAILURE);
             }
         }
         Some(Commands::Tui {
@@ -715,7 +723,7 @@ pub async fn run(entry: Entry) -> Result<()> {
             if list {
                 let items = discover_sessions(Some(ide), 25);
                 print_sessions(&items, as_json)?;
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
             #[cfg(feature = "tui")]
             {
@@ -793,7 +801,7 @@ pub async fn run(entry: Entry) -> Result<()> {
                         );
                     }
                 }
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
 
             let initial_prompt = prompt.join(" ");
@@ -926,7 +934,7 @@ pub async fn run(entry: Entry) -> Result<()> {
                 );
             }
             if res.status != "success" {
-                std::process::exit(1);
+                return Ok(std::process::ExitCode::FAILURE);
             }
         }
         Some(Commands::Setup {
@@ -957,7 +965,15 @@ pub async fn run(entry: Entry) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn exit_code_from_i32(code: i32) -> std::process::ExitCode {
+    u8::try_from(code)
+        .ok()
+        .filter(|&c| c != 0)
+        .map(std::process::ExitCode::from)
+        .unwrap_or(std::process::ExitCode::FAILURE)
 }
 
 fn handle_skill_command(action: SkillAction) -> Result<()> {
@@ -987,7 +1003,7 @@ fn handle_skill_command(action: SkillAction) -> Result<()> {
         }
         SkillAction::Install {
             targets,
-            all: _,
+            all,
             project,
             json: as_json,
         } => {
@@ -1007,6 +1023,8 @@ fn handle_skill_command(action: SkillAction) -> Result<()> {
                         }
                     }
                     parsed
+                } else if all {
+                    discovered
                 } else {
                     discovered.into_iter().filter(|d| d.detected).collect()
                 };

@@ -5,7 +5,7 @@
 //! keep the exact same conversation memory — all locally on disk with zero LLM
 //! calls and automatic API-key redaction.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -167,6 +167,7 @@ impl FreemuxThread {
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
         let path = dir.join(format!("{}.jsonl", self.id));
+        let _lock = lock_thread_exclusive(&path)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -184,6 +185,7 @@ impl FreemuxThread {
         }
         let rec = ThreadRecord::BaseSession(base.clone());
         writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+        file.flush()?;
         self.persisted_base_session = true;
         Ok(())
     }
@@ -234,6 +236,7 @@ impl FreemuxThread {
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
         let path = dir.join(format!("{}.jsonl", self.id));
+        let _lock = lock_thread_exclusive(&path)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -260,11 +263,13 @@ impl FreemuxThread {
 
         let rec = ThreadRecord::Turn(turn.clone());
         writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+        file.flush()?;
         Ok(path)
     }
 
     /// Load an existing persisted `freemux` thread from its `.jsonl` file.
     pub fn load_from_file(path: &Path) -> Result<Self> {
+        let _lock = lock_thread_shared(path)?;
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read freemux thread {}", path.display()))?;
         let stem = path
@@ -331,6 +336,39 @@ impl FreemuxThread {
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 fn write_threads_dir() -> Option<PathBuf> {
     if cfg!(test) { None } else { threads_dir() }
+}
+
+fn lock_thread_exclusive(thread_path: &Path) -> Result<Option<File>> {
+    let lock_path = thread_path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open thread lock {}", lock_path.display()))?;
+    match file.lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Failed to lock {}", lock_path.display())),
+    }
+}
+
+fn lock_thread_shared(thread_path: &Path) -> Result<Option<File>> {
+    let lock_path = thread_path.with_extension("lock");
+    let file = match File::open(&lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed to open thread lock {}", lock_path.display()));
+        }
+    };
+    match file.lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Failed to lock {}", lock_path.display())),
+    }
 }
 
 /// Directory storing persisted `freemux` cross-CLI conversation threads (`~/.freemux/threads`).
@@ -1079,5 +1117,39 @@ mod tests {
         let body = fs::read_to_string(&exported).unwrap();
         let _ = fs::remove_file(&exported);
         assert!(!body.contains("TOP_SECRET_MEMORY"));
+    }
+
+    #[test]
+    fn concurrent_thread_appends_preserve_every_turn_without_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let thread_id = "mux_locked_race";
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let d = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    for i in 0..5 {
+                        let mut thread = FreemuxThread::new(None);
+                        thread.id = thread_id.to_string();
+                        thread.persisted_header = true;
+                        let turn = ThreadTurn {
+                            ts_unix: (worker * 10 + i) as u64,
+                            backend: "opencode".to_string(),
+                            model: None,
+                            status: "success".to_string(),
+                            prompt: format!("worker {worker} step {i}"),
+                            result: "ok".to_string(),
+                        };
+                        thread.append_turn_to_dir(&d, &turn).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let loaded =
+            FreemuxThread::load_from_file(&dir.path().join(format!("{thread_id}.jsonl"))).unwrap();
+        assert_eq!(loaded.turns.len(), 20);
     }
 }
