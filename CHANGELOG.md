@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Added
+- Shared chain worktrees (`share_worktree`, per-step checkpoints, and `--no-share-worktree` CLI flag) so multi-step chains carry forward worker edits instead of running against independent copies of `HEAD`.
+- Stdin prompt streaming (`claude`, `codex`, `devin`), `-f` prompt spill (`opencode`, `kilo`), bounded/spilled chain handoffs, and explicit OS argv length guards across `SpawnSpec`.
+- Native background wallpaper support in the TUI (`F12` / `Ctrl+B` configurator modal, `--wallpaper <PATH|desktop|none>` CLI flag, live Windows Terminal profile sync + original-setting restore, and transparent `Prompt` / `System prompt` cards).
+- Modularized MCP server (`src/mcp/{schema.rs, policy.rs, prepare.rs, server.rs, tests.rs}`) with bidirectional schema ↔ serde drift tests, JSON-RPC 2.0 envelope validation, and `notifications/cancelled` cancellation.
+- Single-retry `429` `Retry-After` backoff and shared pooled `ureq::Agent` in `src/quota/http.rs` with loopback mock HTTP tests.
+- CI `cargo-llvm-cov` LCOV coverage job, `.github/dependabot.yml`, release version-tag verification (`verify` job), `linux-x86_64-musl` + `windows-aarch64` release builds with build provenance attestation, and musl/ARM64 support in `scripts/install.{sh,ps1}`.
+
+### Changed
+- Moved blocking git/worktree operations out of async contexts with process-tree timeouts and converted `F6` diff apply/discard into non-blocking TUI actions.
+- Reset isolated worktrees before retrying fallback backends and coalesced up to 64 queued TUI `RunEvent` chunks per redraw.
+- Made `freemux skill install --all` install across all known targets (consistent with `remove --all`), replaced `std::process::exit` in `run`/`chain`/`parallel` with `std::process::ExitCode`, and removed unused promo `.mp4` files from `docs/media/`.
+
+### Fixed
+- Fixed multi-byte UTF-8 boundary panic in `src/sessions/redact.rs` during `Ctrl+G` session scans, scoped the TUI panic hook to the main UI thread, and guarded background session scans with `catch_unwind`.
+- Added two-stage conflict-safe `git apply` checks so failed three-way applies never leave conflict markers in the main repository.
+- Emitted a one-time notice in `read_capped` when output exceeds the capture limit, surfaced broken `freemux.toml` warnings in `freemux doctor`, avoided double `detect_all_backends()` in MCP `list_backends`, and added RAII sidecar file locks for concurrent `~/.freemux/threads/*.jsonl` writes.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
