@@ -528,6 +528,7 @@ mod tests {
             cwd: std::env::current_dir().unwrap(),
             env: Vec::new(),
             timeout: Duration::from_millis(400),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 4096,
             stdin: None,
             events: None,
