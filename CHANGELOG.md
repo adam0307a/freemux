@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-22
+
 ### Added
 - `--idle-timeout <seconds>` (`idle_timeout_sec` over MCP, in roles, pipeline steps and `[defaults]`) stops a run that has printed nothing for that long. Off by default.
 - Fallback chains return `attempt_failures` (backend, status, reason, elapsed time), and the CLI and the retry notice show the reason.

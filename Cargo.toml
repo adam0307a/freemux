@@ -1,6 +1,6 @@
 [package]
 name = "freemux"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Single-binary Rust MCP server, CLI, and TUI orchestrator — turn Antigravity, Claude Desktop, or Codex into a manager IDE that offloads routine work to external coding agents and saves premium credits"

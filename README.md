@@ -100,7 +100,7 @@ https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
 - **[Use freemux From Your Phone (docs/remote.md)](docs/remote.md)** — Drive `fmx` remotely over Tailscale + SSH (Termius), AnyDesk / RustDesk, and `tmux` / `screen`.
 - **[Security Policy (SECURITY.md)](SECURITY.md)** — Vulnerability reporting, MCP/worktree guardrails, redaction coverage & limits, and quota credential transparency table.
 - **[Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)** — Local CI checks, repository layout, and backend adapter guide.
-- **[Changelog (CHANGELOG.md)](CHANGELOG.md)** — Release history from `v0.1.0` to `v0.5.2` and `[Unreleased]`.
+- **[Changelog (CHANGELOG.md)](CHANGELOG.md)** — Release history from `v0.1.0` to `v0.5.3` and `[Unreleased]`.
 
 ## Roadmap
 
