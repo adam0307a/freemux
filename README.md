@@ -1,5 +1,7 @@
 # freemux
 
+<img src="icon.png" width="128" alt="freemux octopus mascot drinking coffee">
+
 **The orchestration & shared-memory layer above your coding CLIs — not another coding agent.**
 
 [![CI](https://github.com/adam0307a/freemux/actions/workflows/ci.yml/badge.svg)](https://github.com/adam0307a/freemux/actions/workflows/ci.yml)
