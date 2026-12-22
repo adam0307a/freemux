@@ -5,18 +5,20 @@
 //! the resulting diff.
 
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use crate::process::{SpawnSpec, run_process, terminate_process_tree};
+use crate::process::{OutputReaders, SpawnSpec, run_process};
+use crate::process_tree::ProcessTree;
 use crate::resolver::{ResolutionKind, ResolvedCommand};
 
 const MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -28,11 +30,15 @@ const MAX_UNTRACKED_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_UNTRACKED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
-const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Subject of the baseline commit made from uncommitted local changes.
+const DIRTY_BASELINE_SUBJECT: &str = "freemux: dirty workspace baseline";
 
 /// Serializes `.git/worktrees` metadata mutations (`add` / `remove` / `prune`).
 /// Never held across dirty-workspace file copies or directory removal.
 static WORKTREE_META_LOCK: Mutex<()> = Mutex::const_new(());
+/// Serializes applying: a patch is checked first and written after, and a second patch to the
+/// same file in between would undo what the check established.
+static APPLY_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Active temporary git worktree created for an isolated subagent run.
 #[derive(Debug, Clone)]
@@ -47,6 +53,51 @@ pub struct WorktreeHandle {
     pub base_commit: String,
     /// Number of non-ignored untracked files skipped because snapshot size/count limits were hit.
     pub skipped_untracked: usize,
+    /// Held for as long as any clone of the handle exists. `None` when the OS refuses the lock.
+    _run_lock: Option<Arc<RunLock>>,
+}
+
+/// Tells every freemux process that a run is still working in a worktree. The OS lets go of the
+/// lock when the process ends in any way, so a file left behind means nothing by itself.
+#[derive(Debug)]
+struct RunLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl RunLock {
+    /// Next to the worktree, where neither the worker nor `git worktree remove` gets at it.
+    fn path_for(worktree_dir: &Path) -> PathBuf {
+        worktree_dir.with_extension("lock")
+    }
+
+    fn acquire(worktree_dir: &Path) -> Option<Self> {
+        let path = Self::path_for(worktree_dir);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    fn is_held(worktree_dir: &Path) -> bool {
+        // Shared, so that two processes asking at once do not take each other for a run.
+        File::open(Self::path_for(worktree_dir))
+            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Extracted diff summary & unified patch from an isolated worktree run.
@@ -100,8 +151,8 @@ impl WorktreeHandle {
     }
 }
 
-/// Create a detached temporary `git worktree` rooted at `HEAD` for `cwd`.
-pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
+/// Top-level directory of the repository that contains `cwd`.
+pub async fn repo_root_of(cwd: &Path) -> Result<PathBuf> {
     let top = git_stdout(cwd, &["rev-parse", "--show-toplevel"])
         .await
         .with_context(|| {
@@ -110,7 +161,12 @@ pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
                 cwd.display()
             )
         })?;
-    let repo_root = PathBuf::from(top.trim());
+    Ok(PathBuf::from(top.trim()))
+}
+
+/// Create a detached temporary `git worktree` rooted at `HEAD` for `cwd`.
+pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
+    let repo_root = repo_root_of(cwd).await?;
     let canonical_repo = std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let relative_subdir = canonical_cwd
@@ -121,6 +177,7 @@ pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
     let id = &Uuid::new_v4().simple().to_string()[..10];
     let worktree_dir = crate::config::private_temp_dir("worktrees")?.join(format!("wt-{id}"));
     let wt_str = worktree_dir.to_string_lossy().into_owned();
+    let run_lock = RunLock::acquire(&worktree_dir).map(Arc::new);
 
     // Parallel runs may create several worktrees of the same repo at once; serialize
     // `git worktree add` so concurrent calls never race on `.git/worktrees` metadata.
@@ -168,6 +225,7 @@ pub async fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         dirty_snapshot,
         base_commit,
         skipped_untracked,
+        _run_lock: run_lock,
     })
 }
 
@@ -333,7 +391,7 @@ async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Resu
             "commit",
             "--no-verify",
             "-m",
-            "freemux: dirty workspace baseline",
+            DIRTY_BASELINE_SUBJECT,
         ],
     )
     .await
@@ -345,25 +403,41 @@ async fn snapshot_dirty_workspace(repo_root: &Path, worktree_dir: &Path) -> Resu
 /// Inspect changes made inside `handle.worktree_dir` compared to its baseline commit.
 /// Returns `Ok(None)` when the subagent made no file modifications or additions.
 pub async fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<WorktreeDiff>> {
+    collect_diff(
+        &handle.repo_root,
+        &handle.worktree_dir,
+        &handle.base_commit,
+        handle.dirty_snapshot,
+    )
+    .await
+}
+
+async fn collect_diff(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    base_commit: &str,
+    includes_uncommitted: bool,
+) -> Result<Option<WorktreeDiff>> {
+    ensure_linked(repo_root, worktree_dir).await?;
     // Stage intent-to-add (`-N`) for untracked files (respecting `.gitignore`) so
     // `git diff <base>` captures newly created files alongside modifications.
-    let _ = run_git(&handle.worktree_dir, &["add", "-N", "--all"]).await;
+    let _ = stage_worker_changes(worktree_dir, &["-N"]).await;
 
-    let base = if handle.base_commit.is_empty() {
+    let base = if base_commit.is_empty() {
         "HEAD"
     } else {
-        handle.base_commit.as_str()
+        base_commit
     };
 
-    let raw_diff = git_stdout(&handle.worktree_dir, &["diff", "--binary", base]).await?;
+    let raw_diff = git_stdout(worktree_dir, &["diff", "--binary", base]).await?;
     if raw_diff.trim().is_empty() {
         return Ok(None);
     }
 
-    let stat = git_stdout(&handle.worktree_dir, &["diff", "--stat", base])
+    let stat = git_stdout(worktree_dir, &["diff", "--stat", base])
         .await
         .unwrap_or_default();
-    let numstat = git_stdout(&handle.worktree_dir, &["diff", "--numstat", base])
+    let numstat = git_stdout(worktree_dir, &["diff", "--numstat", base])
         .await
         .unwrap_or_default();
     let (files_changed, insertions, deletions) = parse_numstat(&numstat);
@@ -381,7 +455,7 @@ pub async fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<Wor
                 "{}\n\n... [diff truncated at {} KB — full changes remain in {}]",
                 &redacted_diff[..end],
                 MAX_DIFF_BYTES / 1024,
-                handle.worktree_dir.display()
+                worktree_dir.display()
             ),
             true,
         )
@@ -390,16 +464,16 @@ pub async fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<Wor
     };
 
     Ok(Some(WorktreeDiff {
-        repo_root: handle.repo_root.to_string_lossy().into_owned(),
-        worktree_path: handle.worktree_dir.to_string_lossy().into_owned(),
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        worktree_path: worktree_dir.to_string_lossy().into_owned(),
         stat: redacted_stat,
         files_changed,
         insertions,
         deletions,
         diff,
         truncated,
-        includes_uncommitted: handle.dirty_snapshot,
-        base_commit: handle.base_commit.clone(),
+        includes_uncommitted,
+        base_commit: base_commit.to_string(),
         verify: None,
     }))
 }
@@ -489,6 +563,7 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 /// Reset `handle.worktree_dir` back to its baseline commit and remove any untracked files
 /// left behind by a failed primary worker before a fallback backend runs.
 pub async fn reset_worktree(handle: &WorktreeHandle) -> Result<()> {
+    ensure_linked(&handle.repo_root, &handle.worktree_dir).await?;
     let base = if handle.base_commit.is_empty() {
         "HEAD"
     } else {
@@ -516,7 +591,8 @@ pub async fn reset_worktree(handle: &WorktreeHandle) -> Result<()> {
 /// Snapshot all current edits and untracked files in `handle.worktree_dir` into a commit
 /// and return the resulting `HEAD` SHA without updating `freemux-base-commit`.
 pub async fn checkpoint_worktree(handle: &WorktreeHandle, label: &str) -> Result<String> {
-    run_git(&handle.worktree_dir, &["add", "--all"])
+    ensure_linked(&handle.repo_root, &handle.worktree_dir).await?;
+    stage_worker_changes(&handle.worktree_dir, &[])
         .await
         .with_context(|| {
             format!(
@@ -569,9 +645,10 @@ pub async fn checkpoint_worktree(handle: &WorktreeHandle, label: &str) -> Result
 
 /// Apply all changes from `worktree_path` into `repo_root` safely without dirtying
 /// `repo_root` on conflict, then remove the temporary worktree.
-#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub async fn apply_worktree_changes(repo_root: &Path, worktree_path: &Path) -> Result<String> {
-    let _ = run_git(worktree_path, &["add", "-N", "--all"]).await;
+    let _guard = APPLY_LOCK.lock().await;
+    ensure_linked(repo_root, worktree_path).await?;
+    let _ = stage_worker_changes(worktree_path, &["-N"]).await;
     let base = read_worktree_base_commit(worktree_path).await;
     let patch = git_stdout_bytes(worktree_path, &["diff", "--binary", &base]).await?;
     if patch.iter().all(u8::is_ascii_whitespace) {
@@ -629,7 +706,6 @@ pub async fn apply_worktree_changes(repo_root: &Path, worktree_path: &Path) -> R
     Ok(summary)
 }
 
-#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 fn parse_raw_diff_entries(raw: &[u8]) -> Result<(BTreeSet<String>, Vec<String>)> {
     let mut tokens = raw.split(|&b| b == 0);
     let mut all_paths = BTreeSet::new();
@@ -664,7 +740,6 @@ fn parse_raw_diff_entries(raw: &[u8]) -> Result<(BTreeSet<String>, Vec<String>)>
     Ok((all_paths, added_paths))
 }
 
-#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 async fn probe_three_way_apply(
     repo_root: &Path,
     worktree_path: &Path,
@@ -740,11 +815,264 @@ pub async fn remove_worktree(repo_root: &Path, worktree_path: &Path) -> Result<(
         let wt_owned = worktree_path.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(wt_owned)).await;
     }
+    let _ = std::fs::remove_file(RunLock::path_for(worktree_path));
     {
         let _guard = WORKTREE_META_LOCK.lock().await;
         let _ = run_git(repo_root, &["worktree", "prune"]).await;
     }
     res
+}
+
+/// Remove a finished worktree without applying it. `cwd` names the repository it was made from.
+pub async fn discard_worktree(cwd: &Path, worktree_path: &Path) -> Result<()> {
+    if let Ok(repo_root) = repo_root_of(cwd).await
+        && registered_git_dir(&repo_root, worktree_path)
+            .await?
+            .is_some()
+    {
+        let removed = remove_worktree(&repo_root, worktree_path).await;
+        return if worktree_path.exists() {
+            removed.with_context(|| format!("Failed to remove {}", worktree_path.display()))
+        } else {
+            Ok(())
+        };
+    }
+    if read_link_file(worktree_path).is_some_and(|git_dir| git_dir.is_dir()) {
+        anyhow::bail!(
+            "Worktree {} belongs to another repository, not to {}",
+            worktree_path.display(),
+            cwd.display()
+        );
+    }
+    // The repository is gone, so there is no registration left to clean up.
+    let _ = std::fs::remove_file(RunLock::path_for(worktree_path));
+    let dir = worktree_path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+        .await
+        .context("Removing the worktree panicked")?
+        .with_context(|| format!("Failed to remove {}", worktree_path.display()))
+}
+
+/// A worktree left on disk by a finished (or killed) run.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredWorktree {
+    pub id: String,
+    pub path: String,
+    /// Repository it was made from, as far as its link file still tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub repo_exists: bool,
+    /// A run, in this or another freemux process, is still working in it.
+    pub running: bool,
+    /// Last change of the worktree folder, in seconds since the Unix epoch.
+    pub modified_unix: u64,
+}
+
+/// Every freemux worktree still on disk, newest first.
+pub fn stored_worktrees() -> Vec<StoredWorktree> {
+    let mut found: Vec<StoredWorktree> = worktree_dirs()
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().into_string().ok()?;
+            if !is_worktree_id(&id) || !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let git_dir = read_link_file(&entry.path());
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            Some(StoredWorktree {
+                id,
+                path: entry.path().to_string_lossy().into_owned(),
+                repo_exists: git_dir.as_ref().is_some_and(|dir| dir.is_dir()),
+                running: RunLock::is_held(&entry.path()),
+                // <repo>/.git/worktrees/<id>
+                repo: git_dir
+                    .as_ref()
+                    .and_then(|dir| dir.ancestors().nth(3))
+                    .map(|repo| repo.to_string_lossy().into_owned()),
+                modified_unix: modified
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs()),
+            })
+        })
+        .collect();
+    found.sort_by_key(|w| std::cmp::Reverse(w.modified_unix));
+    found
+}
+
+/// A worktree whose run is over and whose changes wait to be applied or discarded.
+#[cfg(any(feature = "tui", test))]
+#[derive(Debug, Clone)]
+pub struct PendingWorktree {
+    pub modified_unix: u64,
+    pub diff: WorktreeDiff,
+}
+
+/// Hand every finished worktree of `cwd`'s repository to `found`, newest first, except the
+/// `known` paths. Returns how many more belong to other repositories.
+///
+/// Those are only counted: the link file that names their repository can be edited by the worker,
+/// so git must not be run on its word alone.
+#[cfg(any(feature = "tui", test))]
+pub async fn scan_pending_worktrees(
+    cwd: &Path,
+    known: &[String],
+    mut found: impl FnMut(PendingWorktree),
+) -> Result<usize> {
+    let repo_root = repo_root_of(cwd).await?;
+    let registered = worktrees_git_dir(&repo_root).await?;
+    let mut elsewhere = 0;
+    for stored in stored_worktrees() {
+        if stored.running || known.contains(&stored.path) {
+            continue;
+        }
+        if !registered.join(&stored.id).is_dir() {
+            elsewhere += 1;
+            continue;
+        }
+        let note = match collect_stored_diff(&repo_root, Path::new(&stored.path)).await {
+            Ok(Some(diff)) => {
+                found(PendingWorktree {
+                    modified_unix: stored.modified_unix,
+                    diff,
+                });
+                continue;
+            }
+            Ok(None) => "No changes in this worktree.".to_string(),
+            Err(err) => format!("This worktree cannot be read: {err:#}"),
+        };
+        found(PendingWorktree {
+            modified_unix: stored.modified_unix,
+            diff: WorktreeDiff {
+                repo_root: repo_root.to_string_lossy().into_owned(),
+                worktree_path: stored.path,
+                stat: String::new(),
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+                diff: note,
+                truncated: false,
+                includes_uncommitted: false,
+                base_commit: String::new(),
+                verify: None,
+            },
+        });
+    }
+    Ok(elsewhere)
+}
+
+/// [`collect_worktree_diff`] for a worktree whose handle is gone.
+#[cfg(any(feature = "tui", test))]
+async fn collect_stored_diff(
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Result<Option<WorktreeDiff>> {
+    ensure_linked(repo_root, worktree_path).await?;
+    let base = read_worktree_base_commit(worktree_path).await;
+    let subject = git_stdout(worktree_path, &["log", "-1", "--format=%s", &base])
+        .await
+        .unwrap_or_default();
+    let includes_uncommitted = subject.trim() == DIRTY_BASELINE_SUBJECT;
+    collect_diff(repo_root, worktree_path, &base, includes_uncommitted).await
+}
+
+/// Find a worktree by its id (`wt-…`) or path. Only worktrees freemux created are accepted, so
+/// that apply and discard cannot be pointed at any other directory, and only once their run is over.
+pub fn locate_worktree(id_or_path: &str) -> Result<PathBuf> {
+    let given = Path::new(id_or_path);
+    let is_bare_id = given.components().count() == 1;
+    let found = given
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_worktree_id(name))
+        .and_then(|id| {
+            worktree_dirs()
+                .into_iter()
+                .map(|dir| dir.join(id))
+                .find(|known| {
+                    std::fs::symlink_metadata(known).is_ok_and(|m| m.is_dir())
+                        && (is_bare_id || is_same_path(given, known))
+                })
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "No freemux worktree '{id_or_path}' (already applied or discarded, or not created by freemux)"
+            )
+        })?;
+    if RunLock::is_held(&found) {
+        anyhow::bail!("A run is still working in worktree {}", found.display());
+    }
+    Ok(found)
+}
+
+fn is_worktree_id(name: &str) -> bool {
+    name.strip_prefix("wt-")
+        .is_some_and(|hex| hex.len() == 10 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Folders that can hold freemux worktrees. A host started outside the login session has no
+/// `XDG_RUNTIME_DIR`, so what it creates is under the home directory instead.
+fn worktree_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = crate::config::private_temp_dir("worktrees")
+        .into_iter()
+        .collect();
+    if let Some(home) = crate::config::home_dir() {
+        let under_home = home.join(".freemux").join("tmp").join("worktrees");
+        if under_home.is_dir() && !dirs.contains(&under_home) {
+            dirs.push(under_home);
+        }
+    }
+    dirs
+}
+
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Where the worktree's `.git` link file points. Worker-controlled: never trust it on its own.
+fn read_link_file(worktree_path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
+    Some(worktree_path.join(raw.strip_prefix("gitdir:")?.trim()))
+}
+
+/// The repository's own record of the worktree, if it has one.
+async fn registered_git_dir(repo_root: &Path, worktree_path: &Path) -> Result<Option<PathBuf>> {
+    let id = worktree_path
+        .file_name()
+        .context("Worktree path has no name")?;
+    let dir = worktrees_git_dir(repo_root).await?.join(id);
+    Ok(dir.is_dir().then_some(dir))
+}
+
+/// Where the repository keeps its records of linked worktrees.
+async fn worktrees_git_dir(repo_root: &Path) -> Result<PathBuf> {
+    let common = git_stdout(repo_root, &["rev-parse", "--git-common-dir"]).await?;
+    Ok(repo_root.join(common.trim()).join("worktrees"))
+}
+
+/// Refuse to run git in a worktree whose `.git` link no longer leads to its repository.
+///
+/// A worker can edit that file like any other. Pointed at a repository of the worker's own, it
+/// would have git load a config the worker wrote, and git configs can name commands to run.
+async fn ensure_linked(repo_root: &Path, worktree_path: &Path) -> Result<()> {
+    let registered = registered_git_dir(repo_root, worktree_path).await?;
+    let intact = matches!(
+        (registered, read_link_file(worktree_path)),
+        (Some(registered), Some(linked)) if is_same_path(&registered, &linked)
+    );
+    if !intact {
+        anyhow::bail!(
+            "The '.git' link of worktree {} does not lead to {}; refusing to run git in it",
+            worktree_path.display(),
+            repo_root.display()
+        );
+    }
+    Ok(())
 }
 
 async fn resolve_git_dir(dir: &Path) -> Result<PathBuf> {
@@ -754,7 +1082,6 @@ async fn resolve_git_dir(dir: &Path) -> Result<PathBuf> {
     Ok(crate::config::strip_verbatim_prefix(abs))
 }
 
-#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 async fn read_worktree_base_commit(worktree_path: &Path) -> String {
     let Ok(git_dir) = resolve_git_dir(worktree_path).await else {
         return "HEAD".to_string();
@@ -796,15 +1123,56 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-async fn drain_or_abort(handle: &mut tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match tokio::time::timeout(PIPE_DRAIN_GRACE, &mut *handle).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => Vec::new(),
-        Err(_) => {
-            handle.abort();
-            Vec::new()
+/// `git add --all` in a worktree a worker has edited, leaving out repositories nested in it.
+///
+/// For one that is already in the index, `git add` would run `git status` inside it, with the
+/// config found there, and it has no flag to prevent that (see [`guarded_git_args`]).
+async fn stage_worker_changes(worktree_path: &Path, flags: &[&str]) -> Result<()> {
+    let index = git_stdout_bytes(worktree_path, &["ls-files", "--stage", "-z"]).await?;
+    let mut nested = Vec::new();
+    // Entries read `<mode> <object> <stage>\t<path>`; mode 160000 is a nested repository.
+    for entry in index.split(|&b| b == 0) {
+        if entry.starts_with(b"160000 ") {
+            let entry = std::str::from_utf8(entry).context("Invalid UTF-8 path in git index")?;
+            let (_, path) = entry
+                .split_once('\t')
+                .context("Malformed git index entry")?;
+            nested.push(format!(":(top,exclude,literal){path}"));
         }
     }
+    let mut args = vec!["add"];
+    args.extend(flags);
+    args.extend(["--all", "--", "."]);
+    args.extend(nested.iter().map(String::as_str));
+    run_git(worktree_path, &args).await
+}
+
+/// Add the options that keep git from running anything found in the directory it works on.
+///
+/// Most calls here run in a worktree a worker has just edited, and a worker without shell
+/// access must not get one through git:
+/// * hooks, which live in the tree when the project sets a relative `core.hooksPath`;
+/// * repositories nested in the tree, which `diff` and `status` inspect as submodules using the
+///   config found there. Only the command-line flag wins over a `.gitmodules` file.
+fn guarded_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let Some((&subcommand, rest)) = args.split_first() else {
+        return Vec::new();
+    };
+    let mut guarded = Vec::with_capacity(args.len() + 4);
+    // `worktree add` checks out the user's own commit; its `post-checkout` hook may matter.
+    if subcommand != "worktree" {
+        guarded.extend(["-c", "core.hooksPath=/dev/null"]);
+    }
+    guarded.push(subcommand);
+    if matches!(subcommand, "diff" | "status") {
+        guarded.push("--ignore-submodules=dirty");
+    }
+    if subcommand == "diff" {
+        // A global `diff.submodule = diff` would run git inside them as well.
+        guarded.push("--submodule=short");
+    }
+    guarded.extend(rest);
+    guarded
 }
 
 async fn run_git_output_with_timeout(
@@ -814,7 +1182,7 @@ async fn run_git_output_with_timeout(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.args(guarded_git_args(args))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -830,56 +1198,38 @@ async fn run_git_output_with_timeout(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to execute git {:?}", args))?;
-    let pid = child.id();
-    let mut stdout_pipe = child.stdout.take().context("Missing git stdout pipe")?;
-    let mut stderr_pipe = child.stderr.take().context("Missing git stderr pipe")?;
+    let mut tree = ProcessTree::attach(&child);
+    let output = OutputReaders::spawn(&mut child, usize::MAX, None, None)?;
 
-    let mut stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-    let mut stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf).await;
-        buf
-    });
+    let waited = tokio::time::timeout(timeout, child.wait()).await;
+    if !matches!(waited, Ok(Ok(_))) {
+        tree.terminate(&mut child).await;
+    }
+    let (stdout, stderr) = output.finish(tree).await;
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            if !status.success() {
-                let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
-                return Err(anyhow!(
-                    "git {} failed: {}",
-                    args.join(" "),
-                    if stderr_text.is_empty() {
-                        format!("exit {:?}", status.code())
-                    } else {
-                        stderr_text
-                    }
-                ));
-            }
-            Ok(stdout)
-        }
-        Ok(Err(err)) => {
-            terminate_process_tree(&mut child, pid).await;
-            let _ = drain_or_abort(&mut stdout_task).await;
-            let _ = drain_or_abort(&mut stderr_task).await;
-            Err(err).with_context(|| format!("Failed to wait on git {:?}", args))
-        }
+    let status = match waited {
+        Ok(status) => status.with_context(|| format!("Failed to wait on git {:?}", args))?,
         Err(_) => {
-            terminate_process_tree(&mut child, pid).await;
-            let _ = drain_or_abort(&mut stdout_task).await;
-            let _ = drain_or_abort(&mut stderr_task).await;
-            Err(anyhow!(
+            return Err(anyhow!(
                 "git {} timed out after {}",
                 args.join(" "),
                 format_duration(timeout)
-            ))
+            ));
         }
+    };
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+        return Err(anyhow!(
+            "git {} failed: {}",
+            args.join(" "),
+            if stderr_text.is_empty() {
+                format!("exit {:?}", status.code())
+            } else {
+                stderr_text
+            }
+        ));
     }
+    Ok(stdout)
 }
 
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
@@ -892,7 +1242,6 @@ async fn run_git_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> R
         .map(|_| ())
 }
 
-#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 async fn run_git_env_with_timeout(
     cwd: &Path,
     args: &[&str],
@@ -1682,5 +2031,338 @@ mod tests {
         let warn = format_skipped_untracked_warning(summary.skipped_files).unwrap();
         assert!(warn.contains("2 untracked file(s) skipped"), "{warn}");
         assert!(format_skipped_untracked_warning(0).is_none());
+    }
+
+    async fn init_repo(repo: &Path) {
+        run_git(repo, &["init"]).await.unwrap();
+        for (key, value) in [
+            ("user.email", "test@freemux.dev"),
+            ("user.name", "freemux-test"),
+        ] {
+            run_git(repo, &["config", key, value]).await.unwrap();
+        }
+        std::fs::write(repo.join("hello.txt"), "line1\n").unwrap();
+        run_git(repo, &["add", "."]).await.unwrap();
+        run_git(repo, &["commit", "-m", "init"]).await.unwrap();
+    }
+
+    /// Give `repo` a config that writes `marker` as soon as git looks at its files.
+    async fn plant_fsmonitor(repo: &Path, marker: &Path) {
+        let marker = crate::config::strip_verbatim_prefix(marker.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let hook = format!("echo x > '{marker}'; false");
+        run_git(repo, &["config", "core.fsmonitor", &hook])
+            .await
+            .unwrap();
+    }
+
+    /// The link file is as editable as any other file in the worktree. Followed blindly, it lets
+    /// a worker without shell access run commands through the config of a repository it wrote.
+    #[tokio::test]
+    async fn worker_cannot_redirect_git_through_the_worktree_link_file() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        let handle = create_worktree(dir.path()).await.unwrap();
+        let wt = &handle.worktree_dir;
+
+        let planted = wt.join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        run_git(&planted, &["init"]).await.unwrap();
+        let marker = dir.path().join("command-ran");
+        plant_fsmonitor(&planted, &marker).await;
+        std::fs::write(wt.join("hello.txt"), "changed\n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: planted/.git\n").unwrap();
+
+        let collected = collect_worktree_diff(&handle).await;
+        let applied = apply_worktree_changes(&handle.repo_root, wt).await;
+        let reset = reset_worktree(&handle).await;
+        let checkpoint = checkpoint_worktree(&handle, "step").await;
+        let ran = marker.exists();
+        let _ = remove_worktree(&handle.repo_root, wt).await;
+
+        assert!(!ran, "a command from the planted git config was executed");
+        for err in [
+            collected.unwrap_err(),
+            applied.unwrap_err(),
+            reset.unwrap_err(),
+            checkpoint.unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains("link"), "{err:#}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hello.txt"))
+                .unwrap()
+                .trim_end(),
+            "line1"
+        );
+        assert!(!wt.exists());
+    }
+
+    /// Same trick without touching the link: git inspects a repository nested in the worktree
+    /// as a submodule, with the config that repository brings along.
+    #[tokio::test]
+    async fn repository_planted_in_a_worktree_cannot_run_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        let handle = create_worktree(dir.path()).await.unwrap();
+
+        let planted = handle.worktree_dir.join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        init_repo(&planted).await;
+        let marker = dir.path().join("command-ran");
+        plant_fsmonitor(&planted, &marker).await;
+        std::fs::write(planted.join("hello.txt"), "changed\n").unwrap();
+        std::fs::write(
+            handle.worktree_dir.join(".gitmodules"),
+            "[submodule \"planted\"]\n\tpath = planted\n\turl = ./planted\n\tignore = none\n",
+        )
+        .unwrap();
+        std::fs::write(handle.worktree_dir.join("hello.txt"), "worker edit\n").unwrap();
+
+        let diff = collect_worktree_diff(&handle).await.unwrap().unwrap();
+        checkpoint_worktree(&handle, "step").await.unwrap();
+        let after_checkpoint = collect_worktree_diff(&handle).await.unwrap();
+        reset_worktree(&handle).await.unwrap();
+        let ran = marker.exists();
+        remove_worktree(&handle.repo_root, &handle.worktree_dir)
+            .await
+            .unwrap();
+
+        assert!(!ran, "a command from the planted git config was executed");
+        assert!(diff.diff.contains("+worker edit"), "{}", diff.diff);
+        assert!(after_checkpoint.is_some());
+    }
+
+    /// Projects that keep their hooks in the tree (husky and others set a relative
+    /// `core.hooksPath`) would otherwise run whatever hook the worker just wrote.
+    #[tokio::test]
+    async fn hooks_written_by_the_worker_are_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        run_git(dir.path(), &["config", "core.hooksPath", ".hooks"])
+            .await
+            .unwrap();
+        let handle = create_worktree(dir.path()).await.unwrap();
+
+        let marker = dir.path().join("hook-ran");
+        let hooks = handle.worktree_dir.join(".hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        for name in ["post-index-change", "prepare-commit-msg", "post-commit"] {
+            let hook = hooks.join(name);
+            let target = crate::config::strip_verbatim_prefix(marker.clone())
+                .to_string_lossy()
+                .replace('\\', "/");
+            std::fs::write(&hook, format!("#!/bin/sh\necho {name} >> '{target}'\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        collect_worktree_diff(&handle).await.unwrap().unwrap();
+        checkpoint_worktree(&handle, "step").await.unwrap();
+        reset_worktree(&handle).await.unwrap();
+        let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+        remove_worktree(&handle.repo_root, &handle.worktree_dir)
+            .await
+            .unwrap();
+        assert_eq!(ran, "", "hooks written by the worker were executed");
+    }
+
+    #[tokio::test]
+    async fn locate_worktree_accepts_only_worktrees_freemux_created() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        let handle = create_worktree(dir.path()).await.unwrap();
+        let id = handle
+            .worktree_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (repo_root, worktree_dir) = (handle.repo_root.clone(), handle.worktree_dir.clone());
+        drop(handle);
+
+        let by_id = locate_worktree(&id).unwrap();
+        let by_path = locate_worktree(&worktree_dir.to_string_lossy()).unwrap();
+        assert_eq!(by_id, by_path);
+        assert!(by_id.join("hello.txt").is_file());
+
+        // Same name, different place.
+        let lookalike = dir.path().join(&id);
+        std::fs::create_dir(&lookalike).unwrap();
+        for refused in [
+            lookalike.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+            format!("{}/..", worktree_dir.display()),
+            format!("../worktrees/{id}"),
+            "wt-0000000000".to_string(),
+            "..".to_string(),
+            String::new(),
+        ] {
+            assert!(locate_worktree(&refused).is_err(), "accepted {refused:?}");
+        }
+
+        remove_worktree(&repo_root, &worktree_dir).await.unwrap();
+        assert!(locate_worktree(&id).is_err());
+    }
+
+    #[tokio::test]
+    async fn discard_checks_the_owner_and_cleans_up_after_a_deleted_repository() {
+        let (owner, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        init_repo(owner.path()).await;
+        init_repo(other.path()).await;
+        let handle = create_worktree(owner.path()).await.unwrap();
+        let wt = &handle.worktree_dir;
+
+        let err = discard_worktree(other.path(), wt).await.unwrap_err();
+        assert!(format!("{err:#}").contains("another repository"), "{err:#}");
+        assert!(wt.is_dir());
+
+        // Nothing can use the worktree of a repository that no longer exists.
+        std::fs::rename(
+            owner.path().join(".git"),
+            owner.path().join("moved-away.git"),
+        )
+        .unwrap();
+        discard_worktree(other.path(), wt).await.unwrap();
+        assert!(!wt.exists());
+
+        let handle = create_worktree(other.path()).await.unwrap();
+        discard_worktree(other.path(), &handle.worktree_dir)
+            .await
+            .unwrap();
+        assert!(!handle.worktree_dir.exists());
+    }
+
+    fn path_string(handle: &WorktreeHandle) -> String {
+        handle.worktree_dir.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_worktree_in_use_is_marked_and_cannot_be_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        let handle = create_worktree(dir.path()).await.unwrap();
+        let (repo_root, path) = (handle.repo_root.clone(), path_string(&handle));
+        let is_running = || {
+            stored_worktrees()
+                .into_iter()
+                .find(|w| w.path == path)
+                .expect("worktree is on disk")
+                .running
+        };
+
+        assert!(is_running());
+        let err = locate_worktree(&path).unwrap_err();
+        assert!(err.to_string().contains("still working"), "{err}");
+
+        // A clone keeps it in use, the last one gone frees it.
+        let clone = handle.clone();
+        drop(handle);
+        assert!(is_running());
+        drop(clone);
+        assert!(!is_running());
+        locate_worktree(&path).unwrap();
+
+        // A freemux that was killed leaves the lock file, but not the lock.
+        let lock_file = Path::new(&path).with_extension("lock");
+        assert!(!lock_file.exists());
+        std::fs::write(&lock_file, "").unwrap();
+        assert!(!is_running());
+        remove_worktree(&repo_root, Path::new(&path)).await.unwrap();
+        assert!(!lock_file.exists());
+    }
+
+    #[tokio::test]
+    async fn pending_scan_covers_finished_worktrees_of_this_repository_only() {
+        let (repo, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        init_repo(repo.path()).await;
+        init_repo(other.path()).await;
+
+        let unchanged = create_worktree(repo.path()).await.unwrap();
+        std::fs::write(repo.path().join("mine.txt"), "not committed yet\n").unwrap();
+        let edited = create_worktree(repo.path()).await.unwrap();
+        std::fs::write(edited.worktree_dir.join("new.txt"), "from the worker\n").unwrap();
+        let known = create_worktree(repo.path()).await.unwrap();
+        let running = create_worktree(repo.path()).await.unwrap();
+        let foreign = create_worktree(other.path()).await.unwrap();
+        // Its worker pointed the link at a repository of its own choice.
+        let tampered = create_worktree(repo.path()).await.unwrap();
+        std::fs::copy(
+            foreign.worktree_dir.join(".git"),
+            tampered.worktree_dir.join(".git"),
+        )
+        .unwrap();
+
+        let paths = [&unchanged, &edited, &known, &running, &foreign, &tampered].map(path_string);
+        let [
+            unchanged_path,
+            edited_path,
+            known_path,
+            running_path,
+            foreign_path,
+            tampered_path,
+        ] = &paths;
+        let roots = [
+            repo.path(),
+            repo.path(),
+            repo.path(),
+            other.path(),
+            repo.path(),
+        ];
+        drop((unchanged, edited, known, foreign, tampered));
+
+        let mut found = Vec::new();
+        let elsewhere =
+            scan_pending_worktrees(repo.path(), std::slice::from_ref(known_path), |w| {
+                found.push(w);
+            })
+            .await
+            .unwrap();
+        drop(running);
+
+        let by_path = |path: &String| found.iter().find(|w| &w.diff.worktree_path == path);
+        let edited = by_path(edited_path).expect("edited worktree is found");
+        assert_eq!((edited.diff.files_changed, edited.diff.insertions), (1, 1));
+        assert!(edited.diff.diff.contains("+from the worker"));
+        assert!(!edited.diff.diff.contains("not committed yet"));
+        assert!(edited.diff.includes_uncommitted);
+        assert!(edited.modified_unix > 0);
+
+        let unchanged = by_path(unchanged_path).expect("unchanged worktree is found");
+        assert_eq!(unchanged.diff.files_changed, 0);
+        assert!(unchanged.diff.diff.contains("No changes"));
+        assert!(!unchanged.diff.includes_uncommitted);
+
+        let tampered = by_path(tampered_path).expect("tampered worktree is found");
+        assert!(
+            tampered.diff.diff.contains("cannot be read"),
+            "{tampered:?}"
+        );
+
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(elsewhere >= 1, "the other repository's worktree is counted");
+
+        let finished = [
+            unchanged_path,
+            edited_path,
+            known_path,
+            foreign_path,
+            tampered_path,
+        ];
+        for (root, path) in roots.iter().zip(finished) {
+            let _ = remove_worktree(root, Path::new(path)).await;
+        }
+        let _ = remove_worktree(repo.path(), Path::new(running_path)).await;
+    }
+
+    #[tokio::test]
+    async fn pending_scan_reports_a_folder_without_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = scan_pending_worktrees(dir.path(), &[], |_| {}).await;
+        assert!(res.is_err());
     }
 }

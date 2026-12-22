@@ -69,8 +69,37 @@ pub(super) fn handle_tools_list() -> Value {
                 "required": ["job_id"]
             }
         }),
+        worktree_action_schema(
+            "apply_worktree",
+            "Apply the changes of a finished worktree run to the repository, then remove the worktree. Use this instead of saving the returned diff: that text is redacted and may be truncated. Nothing is changed when the patch conflicts. Review the diff first.",
+        ),
+        worktree_action_schema(
+            "discard_worktree",
+            "Delete the worktree of a finished run without applying it. Its changes are lost. Use it for results you reject, so worktrees do not pile up.",
+        ),
     ];
     json!({ "tools": tools })
+}
+
+fn worktree_action_schema(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute path of the repository the run was started in."
+                },
+                "worktree_path": {
+                    "type": "string",
+                    "description": "worktree.worktree_path from the run's result (or just its wt-... id)."
+                }
+            },
+            "required": ["cwd", "worktree_path"]
+        }
+    })
 }
 
 fn run_agent_schema() -> Value {

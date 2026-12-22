@@ -1155,9 +1155,29 @@ fn push_chat_turn_lines(lines: &mut Vec<Line<'static>>, turn: &crate::tui::app::
     lines.push(Line::from(header));
 
     if let Some(orig) = turn.fallback_from {
+        let outcome = if turn.status == "success" {
+            " (auto-recovered)"
+        } else {
+            ""
+        };
         lines.push(Line::from(Span::styled(
-            format!("  fallback: {orig} -> {} (auto-recovered)", turn.backend),
+            format!("  fallback: {orig} -> {}{outcome}", turn.backend),
             Style::default().fg(th().warn),
+        )));
+    }
+    for failure in &turn.attempt_failures {
+        // Zero when the backend never ran, e.g. because its quota was used up.
+        let elapsed = if failure.elapsed_ms > 0 {
+            format!(", {:.1}s", failure.elapsed_ms as f64 / 1000.0)
+        } else {
+            String::new()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    {} ({}{elapsed}): {}",
+                failure.backend, failure.status, failure.reason
+            ),
+            Style::default().fg(th().dim),
         )));
     }
     if let Some(wt) = &turn.worktree_summary {
@@ -1222,6 +1242,7 @@ pub(super) fn result_lines(app: &App) -> Vec<Line<'static>> {
             elapsed_ms: Some(res.execution_time_ms),
             session_id: res.session_id.clone(),
             fallback_from: res.fallback_from,
+            attempt_failures: res.attempt_failures.clone(),
             worktree_summary: res.worktree.as_ref().map(|wt| {
                 format!(
                     "{} file(s) (+{} -{}) · F6 review & Apply",

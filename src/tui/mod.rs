@@ -156,6 +156,8 @@ async fn event_loop(
     run_rx: &mut mpsc::UnboundedReceiver<RunEvent>,
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(TICK);
+    let stop = crate::shutdown::requested();
+    tokio::pin!(stop);
 
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
@@ -184,6 +186,7 @@ async fn event_loop(
                 }
             }
             _ = ticker.tick() => app.on_tick(),
+            () = &mut stop => app.quit(),
         }
     }
 }

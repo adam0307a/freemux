@@ -32,8 +32,8 @@ pub(in crate::tui::ui) use ratatui::widgets::{
 
 pub(in crate::tui::ui) use super::activity::ActivityKind;
 pub(in crate::tui::ui) use super::app::{
-    App, BackendPickerRow, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget, RoleField,
-    RunFocus, Tab, WallpaperFocus, build_backend_picker_rows,
+    App, BackendPickerRow, DiffItem, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget,
+    RoleField, RunFocus, Tab, WallpaperFocus, build_backend_picker_rows,
 };
 pub(in crate::tui::ui) use super::mascot;
 pub(in crate::tui::ui) use super::project::project_of;
@@ -354,6 +354,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("a", "install all detected"),
             ("x", "remove"),
             ("Tab", "preview"),
+            ("Esc", "close"),
+        ]
+    } else if app.diff_modal.as_ref().is_some_and(|m| m.items.len() > 1) {
+        &[
+            ("Tab/←→", "next worktree"),
+            ("↑↓/wheel", "scroll"),
+            ("a/Enter", "apply"),
+            ("x", "discard"),
+            ("c", "copy path"),
+            ("o", "open folder"),
             ("Esc", "close"),
         ]
     } else if app.diff_modal.is_some() {

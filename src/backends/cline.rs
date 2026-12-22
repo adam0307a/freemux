@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    format_timeout_message,
+    format_timeout_message, prompt_argument,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::resolve_cli;
@@ -23,8 +23,11 @@ pub struct ParsedClineOutput {
 
 /// Build the CLI arguments for a headless `cline --json` invocation.
 pub fn build_cline_args(req: &RunRequest) -> Vec<String> {
-    let formatted_prompt =
-        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
+    let formatted_prompt = prompt_argument(format_prompt_with_files(
+        req.system_prompt.as_deref(),
+        &req.prompt,
+        &req.files,
+    ));
 
     let mut args = vec![
         "--json".to_string(),

@@ -9,6 +9,7 @@ mod memory;
 mod parallel;
 mod pipeline;
 mod process;
+mod process_tree;
 // Only the TUI answers questions; headless builds still compile the bridge types.
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod question;
@@ -19,6 +20,7 @@ mod roles;
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod sessions;
 mod setup;
+mod shutdown;
 mod skills;
 #[cfg(feature = "tui")]
 mod tui;
@@ -219,6 +221,11 @@ enum Commands {
         #[arg(required = true)]
         prompt: Vec<String>,
     },
+    /// List, apply or discard what `--worktree` runs left behind
+    Worktree {
+        #[command(subcommand)]
+        action: Option<WorktreeAction>,
+    },
     /// Launch the interactive terminal UI
     Tui {
         /// Path to freemux.toml / agents.toml
@@ -320,6 +327,32 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+enum WorktreeAction {
+    /// Show every worktree that was neither applied nor discarded
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a worktree's changes to the repository, then remove the worktree
+    Apply {
+        /// Worktree id (wt-...) or path
+        worktree: String,
+        /// Repository to apply to (defaults to the current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Delete worktrees without applying them (their changes are lost)
+    Discard {
+        /// Worktree ids (wt-...) or paths
+        #[arg(required = true)]
+        worktrees: Vec<String>,
+        /// Repository they were made from (defaults to the current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum SkillAction {
     /// Show skill install status across all supported CLI & IDE skill directories
     Status {
@@ -361,8 +394,20 @@ pub enum Entry {
     Fmx,
 }
 
+/// How long the process may take to wind down after its work is done.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Shared entry point of the `freemux` and `fmx` binaries.
-pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
+pub fn start(entry: Entry) -> Result<std::process::ExitCode> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let outcome = runtime.block_on(run(entry));
+    // Dropping the runtime would wait without limit for blocking reads that can no longer
+    // finish, such as stdin when the server was told to stop by a signal.
+    runtime.shutdown_timeout(EXIT_GRACE);
+    outcome
+}
+
+async fn run(entry: Entry) -> Result<std::process::ExitCode> {
     init_tracing();
     let cli = match entry {
         Entry::Freemux => Cli::parse(),
@@ -492,7 +537,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
-            let req = resolve_run_request(
+            let mut req = resolve_run_request(
                 &cfg,
                 RunAgentArgs {
                     agent,
@@ -515,7 +560,15 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
             )
             .map_err(anyhow::Error::msg)?;
 
-            let result = execute_backend(req).await?;
+            let (outcome, interrupted) = shutdown::cancellable(|cancel| {
+                req.cancel = Some(cancel);
+                execute_backend(req)
+            })
+            .await;
+            let result = match outcome {
+                Err(_) if interrupted => return Ok(shutdown::INTERRUPTED.into()),
+                outcome => outcome?,
+            };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -525,6 +578,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                         "\n[freemux worktree] {} file(s) changed (+{} -{}) at {}",
                         wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                     );
+                    print_worktree_hint(&wt.worktree_path);
                     if !wt.stat.is_empty() {
                         eprintln!("{}", wt.stat);
                     }
@@ -555,6 +609,9 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                         result.status, sid, result.execution_time_ms
                     );
                 }
+            }
+            if interrupted {
+                return Ok(shutdown::INTERRUPTED.into());
             }
             if result.status != "success" {
                 // A non-success status (e.g. `verify_failed`) can carry a worker exit code of 0.
@@ -633,10 +690,12 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
             let max_concurrency = max_concurrency
                 .unwrap_or(DEFAULT_MAX_CONCURRENCY)
                 .min(tasks.len());
-            let res = execute_parallel(ParallelRequest {
-                tasks,
-                max_concurrency,
-                cancel: None,
+            let (res, interrupted) = shutdown::cancellable(|cancel| {
+                execute_parallel(ParallelRequest {
+                    tasks,
+                    max_concurrency,
+                    cancel: Some(cancel),
+                })
             })
             .await;
 
@@ -652,6 +711,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                                 "[freemux worktree] {} file(s) changed (+{} -{}) at {}",
                                 wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                             );
+                            print_worktree_hint(&wt.worktree_path);
                             if let Some(v) = &wt.verify {
                                 eprintln!(
                                     "[freemux verify] `{}` {}",
@@ -670,6 +730,9 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                     "[freemux parallel] status={} succeeded={} failed={} elapsed_ms={}",
                     res.status, res.succeeded, res.failed, res.total_elapsed_ms
                 );
+            }
+            if interrupted {
+                return Ok(shutdown::INTERRUPTED.into());
             }
             if res.status != "success" {
                 return Ok(std::process::ExitCode::FAILURE);
@@ -777,6 +840,9 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
             let items = discover_sessions(ide, limit);
             print_sessions(&items, as_json)?;
         }
+        Some(Commands::Worktree { action }) => {
+            handle_worktree_command(action.unwrap_or(WorktreeAction::List { json: false })).await?;
+        }
         Some(Commands::Skill { action }) => {
             handle_skill_command(action.unwrap_or(SkillAction::Status { json: false }))?;
         }
@@ -881,24 +947,30 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                 None
             };
 
-            let res = execute_pipeline(
-                &cfg,
-                PipelineRequest {
-                    pipeline_name,
-                    steps: resolved_steps,
-                    initial_prompt,
-                    cwd: resolved_cwd,
-                    files,
-                    stop_on_error,
-                    default_worktree: worktree,
-                    share_worktree,
-                    default_verify: verify,
-                    events: if as_json { None } else { Some(event_tx) },
-                    cancel: None,
-                    questions: None,
-                },
-            )
-            .await?;
+            let (outcome, interrupted) = shutdown::cancellable(|cancel| {
+                execute_pipeline(
+                    &cfg,
+                    PipelineRequest {
+                        pipeline_name,
+                        steps: resolved_steps,
+                        initial_prompt,
+                        cwd: resolved_cwd,
+                        files,
+                        stop_on_error,
+                        default_worktree: worktree,
+                        share_worktree,
+                        default_verify: verify,
+                        events: if as_json { None } else { Some(event_tx) },
+                        cancel: Some(cancel),
+                        questions: None,
+                    },
+                )
+            })
+            .await;
+            let res = match outcome {
+                Err(_) if interrupted => return Ok(shutdown::INTERRUPTED.into()),
+                outcome => outcome?,
+            };
 
             if let Some(handle) = printer {
                 let _ = handle.await;
@@ -913,6 +985,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                         "\n[freemux worktree] {} file(s) changed (+{} -{}) at {}",
                         wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                     );
+                    print_worktree_hint(&wt.worktree_path);
                     if !wt.stat.is_empty() {
                         eprintln!("{}", wt.stat);
                     }
@@ -948,6 +1021,9 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                     res.steps.len(),
                     res.total_elapsed_ms
                 );
+            }
+            if interrupted {
+                return Ok(shutdown::INTERRUPTED.into());
             }
             if res.status != "success" {
                 return Ok(std::process::ExitCode::FAILURE);
@@ -990,6 +1066,63 @@ fn exit_code_from_i32(code: i32) -> std::process::ExitCode {
         .filter(|&c| c != 0)
         .map(std::process::ExitCode::from)
         .unwrap_or(std::process::ExitCode::FAILURE)
+}
+
+async fn handle_worktree_command(action: WorktreeAction) -> Result<()> {
+    let or_current = |cwd: Option<PathBuf>| cwd.map_or_else(std::env::current_dir, Ok);
+    match action {
+        WorktreeAction::List { json: as_json } => {
+            let stored = worktree::stored_worktrees();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "worktrees": stored }))?
+                );
+            } else if stored.is_empty() {
+                println!("No worktrees left over.");
+            } else {
+                println!("{:<15} {:<12} REPOSITORY", "ID", "CHANGED");
+                for w in &stored {
+                    println!(
+                        "{:<15} {:<12} {}{}",
+                        w.id,
+                        format_relative_age(w.modified_unix),
+                        w.repo.as_deref().unwrap_or("(unknown)"),
+                        match (w.running, w.repo_exists) {
+                            (true, _) => " (running)",
+                            (false, true) => "",
+                            (false, false) => " (deleted)",
+                        }
+                    );
+                }
+            }
+        }
+        WorktreeAction::Apply { worktree: id, cwd } => {
+            let path = worktree::locate_worktree(&id)?;
+            let repo_root = worktree::repo_root_of(&or_current(cwd)?).await?;
+            let summary = worktree::apply_worktree_changes(&repo_root, &path).await?;
+            println!("{summary}");
+        }
+        WorktreeAction::Discard { worktrees, cwd } => {
+            let cwd = or_current(cwd)?;
+            for id in &worktrees {
+                let path = worktree::locate_worktree(id)?;
+                worktree::discard_worktree(&cwd, &path).await?;
+                println!("Discarded {}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tell the user what to do with a worktree that a run left for review.
+fn print_worktree_hint(worktree_path: &str) {
+    if let Some(id) = std::path::Path::new(worktree_path).file_name() {
+        let id = id.to_string_lossy();
+        eprintln!(
+            "[freemux worktree] keep it: freemux worktree apply {id} | drop it: freemux worktree discard {id}"
+        );
+    }
 }
 
 fn handle_skill_command(action: SkillAction) -> Result<()> {

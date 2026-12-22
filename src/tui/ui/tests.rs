@@ -21,9 +21,9 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc;
 
-use crate::backends::{BackendKind, RunResult};
+use crate::backends::{AttemptFailure, BackendKind, RunResult};
 use crate::config::AppConfig;
-use crate::tui::app::RunEvent;
+use crate::tui::app::{DiffItem, DiffModal, RunEvent};
 
 fn test_app() -> App {
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -465,6 +465,73 @@ fn finished_run_renders_result_and_history() {
     let text = render(&mut app, 120, 40);
     assert!(text.contains("all good"));
     assert!(text.contains("success"));
+}
+
+#[test]
+fn chat_says_why_a_backend_was_given_up() {
+    let failure = |backend, status: &str, reason: &str, elapsed_ms| AttemptFailure {
+        backend,
+        status: status.to_string(),
+        reason: reason.to_string(),
+        elapsed_ms,
+    };
+    let mut run = RunResult {
+        status: "success".to_string(),
+        backend: BackendKind::Opencode,
+        agent: None,
+        model: None,
+        result: "all good".to_string(),
+        session_id: None,
+        exit_code: Some(0),
+        execution_time_ms: 10,
+        stderr_excerpt: None,
+        fallback_from: Some(BackendKind::Codex),
+        attempted_backends: vec![BackendKind::Codex, BackendKind::Opencode],
+        attempt_failures: vec![failure(
+            BackendKind::Codex,
+            "error",
+            "usage limit reached",
+            3_200,
+        )],
+        worktree: None,
+    };
+
+    let mut app = test_app();
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(run.clone()))));
+    let text = render(&mut app, 160, 40);
+    assert!(
+        text.contains("fallback: codex -> opencode (auto-recovered)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("codex (error, 3.2s): usage limit reached"),
+        "{text}"
+    );
+
+    // The replacement failed as well, so nothing was recovered. A backend skipped for its quota
+    // never ran, so it has no duration.
+    run.status = "timeout".to_string();
+    run.attempt_failures = vec![
+        failure(BackendKind::Codex, "quota_exhausted", "weekly limit", 0),
+        failure(
+            BackendKind::Opencode,
+            "timeout",
+            "no output for 90s",
+            90_000,
+        ),
+    ];
+    let mut app = test_app();
+    app.handle_run_event(RunEvent::Finished(Box::new(Ok(run))));
+    let text = render(&mut app, 160, 40);
+    assert!(!text.contains("auto-recovered"), "{text}");
+    assert!(
+        text.contains("codex (quota_exhausted): weekly limit"),
+        "{text}"
+    );
+    assert!(
+        text.contains("opencode (timeout, 90.0s): no output for 90s"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1093,6 +1160,7 @@ fn result_scroll_beyond_u16_max_renders_bottom_without_wrapping() {
         elapsed_ms: Some(100),
         session_id: None,
         fallback_from: None,
+        attempt_failures: Vec::new(),
         worktree_summary: None,
         result: body,
     });
@@ -1157,6 +1225,7 @@ fn result_lines_cache_reuses_lines_across_scrolls_and_only_rewraps_on_resize() {
         elapsed_ms: Some(50),
         session_id: None,
         fallback_from: None,
+        attempt_failures: Vec::new(),
         worktree_summary: None,
         result: "alpha beta gamma delta epsilon\n".repeat(40),
     });
@@ -1188,6 +1257,7 @@ fn result_lines_cache_reuses_lines_across_scrolls_and_only_rewraps_on_resize() {
         elapsed_ms: Some(25),
         session_id: None,
         fallback_from: None,
+        attempt_failures: Vec::new(),
         worktree_summary: None,
         result: "SECOND-TURN-MARKER".to_string(),
     });
@@ -1214,12 +1284,137 @@ fn truncate_end_and_activity_rows_respect_unicode_display_width() {
     );
 }
 
+fn diff_window(items: Vec<(crate::worktree::WorktreeDiff, Option<u64>)>) -> DiffModal {
+    DiffModal {
+        items: items
+            .into_iter()
+            .map(|(diff, modified_unix)| DiffItem {
+                diff,
+                modified_unix,
+            })
+            .collect(),
+        selected: 0,
+        scroll: 0,
+        busy: None,
+        scan_id: 0,
+        scanning: false,
+        elsewhere: 0,
+    }
+}
+
+#[test]
+fn diff_window_lists_the_waiting_worktrees_only_when_there_is_a_choice() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let diff = |id: &str, stat: &str, files_changed, text: &str| crate::worktree::WorktreeDiff {
+        repo_root: "/tmp/repo".to_string(),
+        worktree_path: format!("/tmp/worktrees/{id}"),
+        stat: stat.to_string(),
+        files_changed,
+        insertions: 7,
+        deletions: 2,
+        diff: text.to_string(),
+        truncated: false,
+        includes_uncommitted: false,
+        base_commit: String::new(),
+        verify: None,
+    };
+    let last_run = diff("wt-aaaaaaaaaa", " src/a.rs | 9 ++", 1, "+first change");
+    let older = diff(
+        "wt-bbbbbbbbbb",
+        " src/b.rs | 5 ++\n src/c.rs | 4 ++",
+        2,
+        "+second change",
+    );
+    let empty = diff("wt-cccccccccc", "", 0, "No changes in this worktree.");
+    let two_hours_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 3600;
+
+    let mut app = test_app();
+    app.diff_modal = Some(diff_window(vec![(last_run.clone(), None)]));
+    app.diff_modal.as_mut().unwrap().elsewhere = 3;
+    let text = render(&mut app, 150, 40);
+    assert!(text.contains("+first change"), "{text}");
+    assert!(text.contains("3 more in other projects"), "{text}");
+    assert!(!text.contains("last run"), "{text}");
+    assert!(!text.contains("next worktree"), "{text}");
+    assert!(app.hits.diff_list.is_none());
+
+    app.diff_modal = Some(diff_window(vec![
+        (last_run, None),
+        (older, Some(two_hours_ago)),
+        (empty, Some(two_hours_ago)),
+    ]));
+    let text = render(&mut app, 150, 40);
+    for expected in [
+        "Waiting for review (3)",
+        "wt-aaaaaaaaaa",
+        "last run",
+        "src/a.rs",
+        "wt-bbbbbbbbbb",
+        "2h ago",
+        "2 file(s) +7 -2",
+        "src/b.rs, …",
+        "No changes in this worktree.",
+        "+first change",
+        "next worktree",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+
+    let rect = app.hits.diff_list.expect("list hit box");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 2,
+        row: rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    let text = render(&mut app, 150, 40);
+    assert!(text.contains("+second change"), "{text}");
+    assert!(!text.contains("+first change"), "{text}");
+
+    // More rows than fit: the selected one stays visible.
+    let many = (0..12)
+        .map(|i| {
+            (
+                diff(&format!("wt-00000000{i:02}"), "", 0, "x"),
+                Some(two_hours_ago),
+            )
+        })
+        .collect();
+    app.diff_modal = Some(diff_window(many));
+    app.diff_modal.as_mut().unwrap().selected = 9;
+    let text = render(&mut app, 150, 40);
+    let rect = app.hits.diff_list.expect("list hit box");
+    assert!(text.contains(" wt-0000000009 "), "{text}");
+    assert!(!text.contains(" wt-0000000000 "), "{text}");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x + 2,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.diff_modal.as_ref().unwrap().selected, 5);
+
+    // Nothing found yet.
+    app.diff_modal = Some(diff_window(Vec::new()));
+    app.diff_modal.as_mut().unwrap().scanning = true;
+    let text = render(&mut app, 150, 40);
+    assert!(text.contains("Looking for worktree changes"), "{text}");
+    for size in [(40, 10), (20, 6), (1, 1)] {
+        let _ = render(&mut app, size.0, size.1);
+    }
+}
+
 #[test]
 fn diff_history_and_session_preview_caches_reuse_lines_across_scrolls() {
     // 1. Diff modal
     let mut app = test_app();
-    app.diff_modal = Some(crate::tui::app::DiffModal {
-        diff: crate::worktree::WorktreeDiff {
+    app.diff_modal = Some(diff_window(vec![(
+        crate::worktree::WorktreeDiff {
             repo_root: "/tmp/repo".to_string(),
             worktree_path: "/tmp/wt".to_string(),
             stat: " 1 file changed".to_string(),
@@ -1232,9 +1427,8 @@ fn diff_history_and_session_preview_caches_reuse_lines_across_scrolls() {
             base_commit: "abc1234".to_string(),
             verify: None,
         },
-        scroll: 0,
-        busy: None,
-    });
+        None,
+    )]));
     let _ = render(&mut app, 110, 32);
     assert_eq!(app.diff_cache.build_count, 1);
     assert_eq!(app.diff_cache.wrap_count, 1);

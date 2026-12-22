@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    format_timeout_message, resolve_cli_or_install_dir,
+    format_timeout_message, prompt_argument, resolve_cli_or_install_dir,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::ResolvedCommand;
@@ -111,8 +111,11 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
 
 /// Build `agy -p` arguments for a non-interactive run with a single JSON result object.
 pub fn build_agy_args(req: &RunRequest) -> Vec<String> {
-    let formatted_prompt =
-        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
+    let formatted_prompt = prompt_argument(format_prompt_with_files(
+        req.system_prompt.as_deref(),
+        &req.prompt,
+        &req.files,
+    ));
 
     let mut args = vec![
         "-p".to_string(),

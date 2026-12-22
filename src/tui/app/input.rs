@@ -356,6 +356,7 @@ impl App {
 
         if !ctrl && !alt && key.code == KeyCode::F(6) {
             self.open_diff_modal();
+            self.start_worktree_scan();
             return;
         }
         if !ctrl && !alt && key.code == KeyCode::F(5) {
@@ -1328,6 +1329,17 @@ impl App {
                 if inside(self.hits.skill_preview) {
                     modal.preview_focus = true;
                 }
+            } else if let Some(modal) = self.diff_modal.as_mut() {
+                if let Some(rect) = self.hits.diff_list
+                    && inside(Some(rect))
+                {
+                    self.selection = None;
+                    if modal.busy.is_none() {
+                        let first = modal.list_start(rect.height as usize);
+                        modal.select(first + (mouse.row - rect.y) as usize);
+                    }
+                    return;
+                }
             } else if let Some(picker) = self.session_picker.as_mut() {
                 if let Some(rect) = self.hits.session_list
                     && inside(Some(rect))
@@ -1478,7 +1490,8 @@ impl App {
         let path = self
             .diff_modal
             .as_ref()
-            .map(|m| m.diff.worktree_path.clone())
+            .and_then(DiffModal::current)
+            .map(|diff| diff.worktree_path.clone())
             .or_else(|| {
                 self.result
                     .as_ref()

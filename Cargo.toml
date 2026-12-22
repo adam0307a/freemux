@@ -36,7 +36,7 @@ ratatui = { version = "0.30", default-features = false, features = [
 ], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "time", "sync", "signal"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -44,6 +44,9 @@ uuid = { version = "1", features = ["v4"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 ruzstd = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
 
 [dev-dependencies]
 tempfile = "3"

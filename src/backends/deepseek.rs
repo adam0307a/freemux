@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    format_timeout_message,
+    format_timeout_message, prompt_argument,
 };
 use crate::config::home_dir;
 use crate::process::{SpawnSpec, run_process};
@@ -184,8 +184,11 @@ fn desktop_candidate_dirs() -> Vec<PathBuf> {
 
 /// Build the CLI arguments for a headless `dsh --profile headless --json` invocation.
 pub fn build_deepseek_args(req: &RunRequest, patch_path: Option<&Path>) -> Vec<String> {
-    let formatted_prompt =
-        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
+    let formatted_prompt = prompt_argument(format_prompt_with_files(
+        req.system_prompt.as_deref(),
+        &req.prompt,
+        &req.files,
+    ));
 
     let mut args = vec!["--profile".to_string(), "headless".to_string()];
 
