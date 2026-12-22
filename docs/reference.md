@@ -50,6 +50,7 @@
 | `freemux run --backend <name> [--fallback a,b] [--worktree [--verify "<cmd>"]] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, `--permission`, `--model`, `--timeout`) |
 | `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--no-share-worktree`, `--verify "<cmd>"`, `--list`) |
 | `freemux parallel -b agy,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
+| `freemux worktree [list\|apply <id>\|discard <id>...]` | Show, apply or delete what `--worktree` runs left behind (`--cwd <repo>`, `list --json`). `apply` uses the exact changes, changes nothing on a conflict, and removes the worktree afterwards |
 | `freemux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `freemux` skill across detected CLI & IDE skill folders (`install --all` installs to all known targets even if not yet detected) |
 | `freemux setup <antigravity\|claude-desktop\|claude-code\|cursor> [--dry-run] [--remove] [--config <path>]` | One-command host IDE setup: configures `freemux serve` MCP entry (with backup) and installs the built-in skill |
 | `freemux doctor [--json] [--no-quota]` | Detect installed CLI backends with live quota/usage (`--no-quota` skips network/CLI quota lookups) |
@@ -105,7 +106,10 @@ claude mcp add freemux -- /path/to/freemux serve
 - `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `idle_timeout_sec`, `background`). Backends with `prompt_stdin` receive prompts over `stdin` (`opencode`/`kilo` spill oversized prompts to temp `-f` files).
 - `list_pipelines` / `run_chain` — Lists and runs sequential output → input pipelines (`steps`, `pipeline`, `worktree`, `share_worktree` defaulting to `true`, `verify`, `background`).
 - `run_parallel` — Runs independent tasks concurrently (`tasks` and/or `backends` shorthand, shared `prompt`/`cwd`/`permission`/`worktree`/`verify`, `max_concurrency`, `background`).
+- `apply_worktree` / `discard_worktree` — Finish a `worktree: true` run (`cwd`, `worktree_path` from its result): apply its exact changes to the repository, or delete them. The returned `diff` is for review only, since it is redacted and may be truncated.
 - `job_status` / `job_result` / `cancel_job` — Track, collect (`wait_sec` up to 300) and cancel background jobs; standard MCP `notifications/cancelled` also cancels in-flight synchronous tool requests, and JSON-RPC 2.0 envelopes are strictly validated. Jobs live in memory only while `freemux serve` runs.
+
+**Process lifetime:** a run ends when its worker exits. Background processes the worker leaves holding its output (a dev server, a watcher) are stopped about two seconds later; ones it fully detached keep running. `Ctrl+C` or `SIGTERM` cancels running workers, removes their temporary worktrees and exits with code 130 (`Ctrl+C` again quits at once). On Windows workers also end when `freemux` itself is killed; on Linux and macOS a `SIGKILL` cannot be caught, so they may keep running.
 
 > For a headless MCP-only binary without TUI dependencies, build with `cargo build --release --no-default-features`.
 
@@ -132,7 +136,7 @@ allow_verify = false # true lets MCP callers supply custom `verify` shell comman
 block_sensitive_files = true # canonicalized guardrail against .env, private keys, and credential files
 # allowed_roots = ["~/projects"] # optional cwd + file canonical root allowlist (supports ~)
 # allowed_backends = ["opencode", "codex"] # optional backend allowlist for MCP calls and fallbacks
-# require_worktree = false # true requires worktree: true for safe-edit / yolo MCP calls
+# require_worktree = false # true requires worktree: true for safe-edit / yolo MCP calls and refuses apply_worktree
 
 [quota]
 enabled = true # set false (or FREEMUX_NO_QUOTA=1) to disable all quota network/CLI lookups

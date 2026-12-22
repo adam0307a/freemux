@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
+use crate::process_tree::ProcessTree;
 use crate::resolver::ResolvedCommand;
 
 /// How often the child process is polled for exit, timeout and cancellation.
@@ -24,6 +26,8 @@ const MAX_UNIX_SINGLE_ARG_BYTES: usize = 120 * 1024;
 /// Conservative total argv byte budget for Unix `ARG_MAX` (macOS limit is 256 KiB shared with env).
 const MAX_UNIX_TOTAL_ARGS_BYTES: usize = 200 * 1024;
 const STDIN_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How long the output pipes may stay open once the child is gone.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Live output chunk emitted while a backend process is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +172,7 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
             spec.command.program.display()
         )
     })?;
+    let mut tree = ProcessTree::attach(&child);
 
     let stdin_task = if let Some(payload) = stdin_payload {
         let mut stdin_pipe = child.stdin.take().context("Missing stdin pipe")?;
@@ -179,27 +184,14 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
         None
     };
 
-    let stdout_pipe = child.stdout.take().context("Missing stdout pipe")?;
-    let stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
-
-    let cap = spec.max_output_bytes;
     let last_activity_ms = Arc::new(AtomicU64::new(0));
-    let stdout_task = tokio::spawn(read_capped(
-        stdout_pipe,
-        cap,
+    let output = OutputReaders::spawn(
+        &mut child,
+        spec.max_output_bytes,
         spec.events.clone(),
-        false,
         Some((start, Arc::clone(&last_activity_ms))),
-    ));
-    let stderr_task = tokio::spawn(read_capped(
-        stderr_pipe,
-        cap,
-        spec.events.clone(),
-        true,
-        Some((start, Arc::clone(&last_activity_ms))),
-    ));
+    )?;
 
-    let pid = child.id();
     let deadline = (!spec.timeout.is_zero()).then(|| tokio::time::Instant::now() + spec.timeout);
     let idle_limit_ms = (!spec.idle_timeout.is_zero())
         .then(|| spec.idle_timeout.as_millis().min(u128::from(u64::MAX)) as u64);
@@ -248,7 +240,7 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
         if let Some(task) = stdin_task.as_ref() {
             task.abort();
         }
-        terminate_process_tree(&mut child, pid).await;
+        tree.terminate(&mut child).await;
     }
 
     if let Some(mut task) = stdin_task
@@ -259,8 +251,7 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
         task.abort();
     }
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let (stdout_bytes, stderr_bytes) = output.finish(tree).await;
 
     Ok(ProcessOutput {
         exit_code,
@@ -272,14 +263,82 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
     })
 }
 
+type SharedBytes = Arc<Mutex<Vec<u8>>>;
+
+/// Background readers for a child's stdout and stderr. What they have read so far stays
+/// available even when a pipe never reaches EOF and a reader has to be abandoned.
+pub(crate) struct OutputReaders {
+    task: JoinHandle<()>,
+    stdout: SharedBytes,
+    stderr: SharedBytes,
+}
+
+impl OutputReaders {
+    pub(crate) fn spawn(
+        child: &mut Child,
+        max_bytes: usize,
+        events: Option<mpsc::UnboundedSender<ProcessEvent>>,
+        activity: Option<(Instant, Arc<AtomicU64>)>,
+    ) -> Result<Self> {
+        let stdout_pipe = child.stdout.take().context("Missing stdout pipe")?;
+        let stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
+        let (stdout, stderr) = (SharedBytes::default(), SharedBytes::default());
+        let (out, err) = (Arc::clone(&stdout), Arc::clone(&stderr));
+        let task = tokio::spawn(async move {
+            tokio::join!(
+                read_capped(
+                    stdout_pipe,
+                    max_bytes,
+                    events.clone(),
+                    false,
+                    activity.clone(),
+                    &out
+                ),
+                read_capped(stderr_pipe, max_bytes, events, true, activity, &err),
+            );
+        });
+        Ok(Self {
+            task,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Collect the remaining output of a child that has exited or was killed.
+    ///
+    /// Normally both pipes close with it. When something it started still holds them open, that
+    /// process is ended after a short grace period, so it can never keep the caller waiting.
+    pub(crate) async fn finish(mut self, mut tree: ProcessTree) -> (Vec<u8>, Vec<u8>) {
+        if self.reached_eof().await {
+            tree.release();
+        } else {
+            tree.kill_all().await;
+            if !self.reached_eof().await {
+                self.task.abort();
+            }
+        }
+        (take_bytes(&self.stdout), take_bytes(&self.stderr))
+    }
+
+    async fn reached_eof(&mut self) -> bool {
+        tokio::time::timeout(PIPE_DRAIN_GRACE, &mut self.task)
+            .await
+            .is_ok()
+    }
+}
+
+fn take_bytes(shared: &SharedBytes) -> Vec<u8> {
+    std::mem::take(&mut *shared.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
     sink: Option<mpsc::UnboundedSender<ProcessEvent>>,
     is_stderr: bool,
     activity: Option<(Instant, Arc<AtomicU64>)>,
-) -> Vec<u8> {
-    let mut buf = Vec::new();
+    collected: &Mutex<Vec<u8>>,
+) {
     let mut chunk = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
     let mut truncated_notified = false;
@@ -294,11 +353,15 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
                 let mut data = std::mem::take(&mut pending);
                 data.extend_from_slice(&chunk[..n]);
 
-                if buf.len() < max_bytes {
-                    let remaining = max_bytes - buf.len();
-                    let take = remaining.min(data.len());
+                let (room, take) = {
+                    let mut buf = collected.lock().unwrap_or_else(PoisonError::into_inner);
+                    let room = max_bytes.saturating_sub(buf.len());
+                    let take = room.min(data.len());
                     buf.extend_from_slice(&data[..take]);
+                    (room, take)
+                };
 
+                if room > 0 {
                     if let Some(tx) = &sink {
                         let text = decode_utf8_prefix(&data[..take], &mut pending);
                         if !text.is_empty() {
@@ -312,7 +375,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    if buf.len() >= max_bytes && data.len() > take && !truncated_notified {
+                    if data.len() > take && !truncated_notified {
                         truncated_notified = true;
                         notify_truncated(sink.as_ref(), is_stderr, max_bytes);
                     }
@@ -324,7 +387,6 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
             Err(_) => break,
         }
     }
-    buf
 }
 
 fn notify_truncated(
@@ -359,68 +421,6 @@ fn decode_utf8_prefix(data: &[u8], pending: &mut Vec<u8>) -> String {
             text
         }
     }
-}
-
-pub(crate) async fn terminate_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
-    #[cfg(windows)]
-    if let Some(pid_val) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid_val.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-    #[cfg(unix)]
-    if let Some(pid_val) = pid
-        && pid_val > 0
-    {
-        let pgid = format!("-{pid_val}");
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        )))]
-        {
-            let status = Command::new("kill")
-                .args(["-KILL", "--", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            if !matches!(status, Ok(s) if s.success()) {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pgid])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
-        }
-    }
-    #[cfg(not(any(windows, unix)))]
-    let _ = pid;
-
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
 #[cfg(test)]
@@ -757,9 +757,18 @@ mod tests {
     async fn read_capped_notifies_once_when_output_exceeds_cap() {
         let payload = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let out = read_capped(std::io::Cursor::new(payload), 16, Some(tx), false, None).await;
+        let out = SharedBytes::default();
+        read_capped(
+            std::io::Cursor::new(payload),
+            16,
+            Some(tx),
+            false,
+            None,
+            &out,
+        )
+        .await;
 
-        assert_eq!(out, b"0123456789abcdef");
+        assert_eq!(take_bytes(&out), b"0123456789abcdef");
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
@@ -844,5 +853,68 @@ mod tests {
         assert!(!out.timed_out, "unexpected timeout: {out:?}");
         assert!(!out.idle_timed_out, "unexpected idle timeout: {out:?}");
         assert_eq!(out.exit_code, Some(0));
+    }
+
+    /// A worker that starts a background process (a dev server, a file watcher) and exits must
+    /// not keep the run open for as long as that process lives.
+    #[tokio::test]
+    async fn background_process_holding_the_pipes_does_not_outlive_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("still-alive.txt");
+        #[cfg(windows)]
+        let (program, args) = {
+            std::fs::write(
+                dir.path().join("background.cmd"),
+                "@echo off\r\necho x > background-started.txt\r\nping -n 7 127.0.0.1 >nul\r\necho x > still-alive.txt\r\n",
+            )
+            .unwrap();
+            let script = dir.path().join("worker.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\nstart /b cmd /c .\\background.cmd\r\necho done\r\n",
+            )
+            .unwrap();
+            (script, Vec::<String>::new())
+        };
+        #[cfg(not(windows))]
+        let (program, args) = (
+            PathBuf::from("sh"),
+            vec![
+                "-c".to_string(),
+                "(echo x > background-started.txt; sleep 6; echo x > still-alive.txt) & echo done"
+                    .to_string(),
+            ],
+        );
+
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program,
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: dir.path().to_path_buf(),
+            env: Vec::new(),
+            timeout: Duration::ZERO,
+            idle_timeout: Duration::ZERO,
+            max_output_bytes: 4096,
+            stdin: None,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(out.elapsed_ms < 5000, "run hung for {} ms", out.elapsed_ms);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert!(out.stdout.contains("done"), "stdout: {}", out.stdout);
+
+        tokio::time::sleep(Duration::from_millis(
+            7500u64.saturating_sub(out.elapsed_ms),
+        ))
+        .await;
+        assert!(dir.path().join("background-started.txt").exists());
+        assert!(!marker.exists(), "background process survived the run");
     }
 }

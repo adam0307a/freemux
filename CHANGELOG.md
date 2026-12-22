@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- MCP tools `apply_worktree` and `discard_worktree`, and `freemux worktree list|apply|discard`, so a worktree run can be finished without the TUI. Hosts were told to `git apply` the returned diff, which is redacted and may be truncated. `[mcp] require_worktree = true` refuses `apply_worktree`.
+- `Ctrl+C` and `SIGTERM` cancel running workers and remove their temporary worktrees (exit code 130); before, workers kept running on Linux and macOS.
+
+### Changed
+- `model`, `cli_agent`, `variant`, `session_id` and `files` values starting with `-` are rejected (write `./-name` for such a file).
+- Background processes that a finished worker left holding its output are stopped after two seconds.
+
+### Fixed
+- `--timeout` and cancellation had no effect once the worker had exited while a process it started kept its output open; the run hung until that process ended.
+- On Windows, workers kept running when `freemux` was killed. Each one now lives in a Job Object that ends with `freemux`, which also makes timeouts reach processes whose parent has already exited.
+- A prompt starting with `-` was parsed as an option by backends that take it as an argument.
+
+### Security
+- Flag-like option values (`variant: "--file=/x/.env"`, `cli_agent: "--dir=/x"`) could attach files and leave the working directory behind `[mcp] block_sensitive_files` and `allowed_roots`.
+- A worker without shell access could have commands run by the git calls `freemux` makes in its worktree: through a redirected `.git` link, a nested repository's config, or hooks in the tree when `core.hooksPath` is relative.
+
 ## [0.5.2] - 2026-12-15
 
 ### Added

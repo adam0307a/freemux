@@ -492,6 +492,16 @@ pub fn format_prompt_with_files(
     )
 }
 
+/// A prompt as a command-line argument. Option parsers look for a dash in the first position
+/// only, so a leading space keeps a task that starts with one from being read as a flag.
+fn prompt_argument(prompt: String) -> String {
+    if prompt.starts_with('-') {
+        format!(" {prompt}")
+    } else {
+        prompt
+    }
+}
+
 const TESTING_MARKER: &str = "[Testing]";
 
 /// Append a short instruction asking an edit-capable worker to cover its change with tests and run
@@ -1276,6 +1286,61 @@ mod tests {
         }
         let text = run_failure_text(&Ok(result_with("error", Some(&stderr)))).unwrap();
         assert!(!crate::quota::looks_rate_limited(&text));
+    }
+
+    /// A task may well start with a dash (a Markdown list, a quoted flag). Backends that take the
+    /// prompt as an argument must not have it parsed as an option.
+    #[test]
+    fn prompt_starting_with_a_dash_is_never_a_flag() {
+        let req = |backend| RunRequest {
+            backend,
+            agent_name: None,
+            system_prompt: None,
+            prompt: "--help me".to_string(),
+            cwd: PathBuf::from("."),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: Vec::new(),
+            session_id: None,
+            timeout_sec: 0,
+            idle_timeout_sec: 0,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            verify_retries: 0,
+            events: None,
+            cancel: None,
+            questions: None,
+        };
+        for (backend, args) in [
+            (
+                BackendKind::Kiro,
+                kiro::build_kiro_args(&req(BackendKind::Kiro)),
+            ),
+            (
+                BackendKind::Cline,
+                cline::build_cline_args(&req(BackendKind::Cline)),
+            ),
+            (
+                BackendKind::Deepseek,
+                deepseek::build_deepseek_args(&req(BackendKind::Deepseek), None),
+            ),
+            (
+                BackendKind::Copilot,
+                copilot::build_copilot_args(&req(BackendKind::Copilot)),
+            ),
+            (
+                BackendKind::Agy,
+                agy::build_agy_args(&req(BackendKind::Agy)),
+            ),
+        ] {
+            let prompt = args.iter().find(|a| a.contains("--help me")).unwrap();
+            assert!(!prompt.starts_with('-'), "{backend}: {args:?}");
+            assert_eq!(prompt.trim_start(), "--help me", "{backend}");
+        }
     }
 
     #[tokio::test]

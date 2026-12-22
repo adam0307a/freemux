@@ -263,7 +263,7 @@ backend = "opencode"
     let tools = tools_list["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     let list_backends_tool = tools
         .iter()
         .find(|t| t["name"] == "list_backends")
@@ -1308,4 +1308,320 @@ fn mcp_serve_supports_notifications_cancelled_and_validates_jsonrpc() {
         "server waited too long for cancelled child: {:?}",
         started_drop.elapsed()
     );
+}
+
+fn wait_for_file(path: &Path, limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    path.exists()
+}
+
+/// Start `freemux run` on a mock worker that writes `started.txt` at once and `survived.txt`
+/// about six seconds later, and return once the worker is running.
+fn spawn_run_with_slow_worker(tmp: &Path) -> std::process::Child {
+    let mock_dir = tmp.join("bin");
+    let work = tmp.join("work");
+    std::fs::create_dir_all(&mock_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    write_mock_cli(
+        &mock_dir,
+        "opencode",
+        "@echo off\necho x > started.txt\nping -n 7 127.0.0.1 >nul\necho x > survived.txt\n",
+        "#!/bin/sh\necho x > started.txt\nsleep 6\necho x > survived.txt\n",
+    );
+    let cfg = write_config(tmp, "[quota]\nenabled = false\n");
+    let child = Command::new(freemux_bin())
+        .args(["run", "--config"])
+        .arg(&cfg)
+        .args(["--backend", "opencode", "--cwd"])
+        .arg(&work)
+        .arg("hi")
+        .env("FREEMUX_NO_QUOTA", "1")
+        .env("PATH", path_with_mock(&mock_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux run");
+    assert!(
+        wait_for_file(
+            &work.join("started.txt"),
+            std::time::Duration::from_secs(20)
+        ),
+        "mock worker never started"
+    );
+    child
+}
+
+/// Nothing can run after a `SIGKILL` on Unix, so only Windows (Job Objects) can promise this.
+#[cfg(windows)]
+#[test]
+fn killing_freemux_also_stops_its_worker() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut child = spawn_run_with_slow_worker(tmp.path());
+
+    child.kill().expect("kill freemux");
+    child.wait().expect("reap freemux");
+
+    let survived = tmp.path().join("work").join("survived.txt");
+    assert!(
+        !wait_for_file(&survived, std::time::Duration::from_secs(8)),
+        "worker kept running after freemux was killed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_a_run_stops_the_worker_and_exits_130() {
+    for signal in ["-INT", "-TERM"] {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut child = spawn_run_with_slow_worker(tmp.path());
+
+        let sent = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("send signal");
+        assert!(sent.success());
+        let status = child.wait().expect("wait for freemux");
+        assert_eq!(status.code(), Some(130), "{signal}: {status:?}");
+
+        let survived = tmp.path().join("work").join("survived.txt");
+        assert!(
+            !wait_for_file(&survived, std::time::Duration::from_secs(8)),
+            "worker kept running after {signal}"
+        );
+    }
+}
+
+/// Hosts stop an MCP server with `SIGTERM` when closing its stdin was not enough.
+#[cfg(unix)]
+#[test]
+fn mcp_serve_exits_on_sigterm_while_stdin_stays_open() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = write_config(tmp.path(), "[quota]\nenabled = false\n");
+    let mut child = Command::new(freemux_bin())
+        .args(["serve", "--config"])
+        .arg(&cfg)
+        .env("FREEMUX_NO_QUOTA", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux serve");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    send_and_recv(&mut stdin, &mut stdout, &ping);
+
+    let started = std::time::Instant::now();
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(sent.success());
+    let status = child.wait().expect("wait for freemux serve");
+    assert!(status.success(), "{status:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    drop(stdin);
+}
+
+/// A repository, a mock worker that adds `secret.env` with a token-like value, and a private
+/// home directory, so the test never touches the worktrees of the user running it.
+struct WorktreeFixture {
+    tmp: TempDir,
+    cfg: PathBuf,
+    token: String,
+}
+
+impl WorktreeFixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        for dir in ["bin", "home", "repo"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+        }
+        let repo = tmp.path().join("repo");
+        git_ok(&repo, &["init"]);
+        git_ok(&repo, &["config", "user.name", "Test User"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("base.txt"), "base\n").expect("write base.txt");
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+
+        let token = format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWx");
+        write_mock_cli(
+            &tmp.path().join("bin"),
+            "opencode",
+            &format!(
+                "@echo off\n>secret.env echo TOKEN={token}\necho {{\"type\":\"text\",\"part\":{{\"text\":\"done\"}}}}\n"
+            ),
+            &format!(
+                "#!/bin/sh\necho TOKEN={token} > secret.env\nprintf '%s\\n' '{{\"type\":\"text\",\"part\":{{\"text\":\"done\"}}}}'\n"
+            ),
+        );
+        let cfg = write_config(
+            tmp.path(),
+            "[defaults]\nwrite_tests = false\n\n[quota]\nenabled = false\n",
+        );
+        Self { tmp, cfg, token }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.tmp.path().join("repo")
+    }
+
+    fn freemux(&self) -> Command {
+        let home = self.tmp.path().join("home");
+        let mut cmd = Command::new(freemux_bin());
+        cmd.env("FREEMUX_NO_QUOTA", "1")
+            .env("PATH", path_with_mock(&self.tmp.path().join("bin")))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_RUNTIME_DIR")
+            .current_dir(self.repo());
+        cmd
+    }
+
+    /// The worker's edit, exactly as it wrote it, or `None` when it is not in the repository.
+    fn applied_secret(&self) -> Option<String> {
+        std::fs::read_to_string(self.repo().join("secret.env"))
+            .ok()
+            .map(|text| text.trim().to_string())
+    }
+}
+
+#[test]
+fn mcp_worktree_result_can_be_applied_exactly_or_discarded() {
+    let fx = WorktreeFixture::new();
+    let mut child = fx
+        .freemux()
+        .args(["serve", "--config"])
+        .arg(&fx.cfg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn freemux serve");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let cwd = fx.repo().to_string_lossy().into_owned();
+    let mut call = |tool: &str, args: Value| {
+        let response = send_and_recv(
+            &mut stdin,
+            &mut stdout,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        );
+        response["result"].clone()
+    };
+    let run = json!({
+        "backend": "opencode", "prompt": "edit", "cwd": cwd,
+        "permission": "safe-edit", "worktree": true
+    });
+
+    let result = call("run_agent", run.clone());
+    let worktree = &result["structuredContent"]["worktree"];
+    let path = worktree["worktree_path"].as_str().expect("worktree path");
+    // The returned diff is redacted, so applying it by hand would write a broken value.
+    let diff = worktree["diff"].as_str().expect("diff");
+    assert!(
+        diff.contains("[REDACTED]") && !diff.contains(&fx.token),
+        "{diff}"
+    );
+    assert_eq!(fx.applied_secret(), None);
+
+    let applied = call(
+        "apply_worktree",
+        json!({ "cwd": cwd, "worktree_path": path }),
+    );
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(applied["structuredContent"]["status"], "applied");
+    assert_eq!(fx.applied_secret(), Some(format!("TOKEN={}", fx.token)));
+    assert!(!Path::new(path).exists());
+
+    let again = call(
+        "apply_worktree",
+        json!({ "cwd": cwd, "worktree_path": path }),
+    );
+    assert_eq!(again["isError"], true, "{again}");
+
+    std::fs::remove_file(fx.repo().join("secret.env")).expect("remove secret.env");
+    let result = call("run_agent", run);
+    let path = result["structuredContent"]["worktree"]["worktree_path"]
+        .as_str()
+        .expect("worktree path");
+    let discarded = call(
+        "discard_worktree",
+        json!({ "cwd": cwd, "worktree_path": path }),
+    );
+    assert_eq!(discarded["isError"], false, "{discarded}");
+    assert!(!Path::new(path).exists());
+    assert_eq!(fx.applied_secret(), None);
+
+    drop(stdin);
+    assert!(child.wait().expect("wait for freemux serve").success());
+}
+
+#[test]
+fn cli_worktree_lists_applies_and_discards() {
+    let fx = WorktreeFixture::new();
+    let run = || {
+        let out = fx
+            .freemux()
+            .args(["run", "--config"])
+            .arg(&fx.cfg)
+            .args(["--backend", "opencode", "--permission", "safe-edit"])
+            .args(["--worktree", "--json", "edit"])
+            .output()
+            .expect("run freemux run");
+        let json: Value = serde_json::from_slice(&out.stdout).expect("parse run JSON");
+        let path = json["worktree"]["worktree_path"].as_str().expect("path");
+        let id = Path::new(path).file_name().expect("worktree id");
+        id.to_string_lossy().into_owned()
+    };
+    let worktree = |args: &[&str]| {
+        let out = fx
+            .freemux()
+            .arg("worktree")
+            .args(args)
+            .output()
+            .expect("run freemux worktree");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    let listed = || {
+        let (ok, text) = worktree(&["list", "--json"]);
+        assert!(ok, "{text}");
+        let json: Value = serde_json::from_str(&text).expect("parse list JSON");
+        json["worktrees"].as_array().expect("worktrees").clone()
+    };
+
+    assert!(listed().is_empty());
+    let (first, second) = (run(), run());
+    let entries = listed();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|w| w["id"] == json!(first)));
+    assert!(entries.iter().all(|w| w["repo_exists"] == true));
+
+    let (ok, text) = worktree(&["apply", &first]);
+    assert!(ok, "{text}");
+    assert_eq!(fx.applied_secret(), Some(format!("TOKEN={}", fx.token)));
+
+    let (ok, text) = worktree(&["discard", &second]);
+    assert!(ok, "{text}");
+    assert!(listed().is_empty());
+
+    let (ok, text) = worktree(&["apply", &second]);
+    assert!(!ok && text.contains(&second), "{text}");
 }

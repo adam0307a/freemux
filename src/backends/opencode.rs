@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::backends::opencode_bridge::{FinalTurn, ServeBridge, server_auth_env, watch_questions};
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
-    format_timeout_message,
+    format_timeout_message, prompt_argument,
 };
 use crate::config::home_dir;
 use crate::process::{ProcessEvent, ProcessOutput, SpawnSpec, run_process};
@@ -118,7 +118,7 @@ fn append_tail_args(
         args.push(prompt_path.to_string_lossy().into_owned());
         Some(TempFileGuard(prompt_path))
     } else {
-        args.push(formatted);
+        args.push(prompt_argument(formatted));
         None
     };
 
@@ -589,6 +589,16 @@ mod tests {
         .unwrap();
         assert!(short_guard.is_none());
         assert!(short_args.contains(&"short prompt".to_string()));
+
+        // A task that starts with a dash must not be parsed as an option.
+        let mut dash_args = Vec::new();
+        append_tail_args(
+            &base_req("--help me".to_string()),
+            ResolutionKind::DirectBinary,
+            &mut dash_args,
+        )
+        .unwrap();
+        assert!(dash_args.contains(&" --help me".to_string()));
 
         let mut spill_args = Vec::new();
         let multiline = "line one\nline two".to_string();

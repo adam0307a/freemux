@@ -23,6 +23,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::backends::BackendKind;
+use crate::process_tree::ProcessTree;
 use crate::question::{QuestionAsk, QuestionPrompt, QuestionReply, QuestionSink};
 use crate::resolver::ResolvedCommand;
 
@@ -38,7 +39,7 @@ const SERVER_USER: &str = "freemux";
 /// A private `opencode serve` process plus the session the run will use.
 pub struct ServeBridge {
     child: Child,
-    pid: Option<u32>,
+    tree: ProcessTree,
     pub client: ServeClient,
     pub password: String,
     pub session_id: String,
@@ -73,18 +74,18 @@ impl ServeBridge {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to start {} serve", resolved.program.display()))?;
-        let pid = child.id();
+        let mut tree = ProcessTree::attach(&child);
 
         match Self::handshake(&mut child, cwd, &password, session_id).await {
             Ok((client, session_id)) => Ok(Self {
                 child,
-                pid,
+                tree,
                 client,
                 password,
                 session_id,
             }),
             Err(err) => {
-                crate::process::terminate_process_tree(&mut child, pid).await;
+                tree.terminate(&mut child).await;
                 Err(err)
             }
         }
@@ -131,7 +132,7 @@ impl ServeBridge {
 
     /// Stop the server and its child processes.
     pub async fn shutdown(mut self) {
-        crate::process::terminate_process_tree(&mut self.child, self.pid).await;
+        self.tree.terminate(&mut self.child).await;
     }
 }
 

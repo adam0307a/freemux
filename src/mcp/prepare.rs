@@ -66,6 +66,27 @@ pub fn fallback_for(
     }
 }
 
+/// Refuse a value the worker CLI would parse as an option of its own. Every one of these becomes
+/// a separate argument, so `variant: "--file=/x/.env"` would attach a file (and `--dir=/x` leave
+/// the working directory) without any `[mcp]` guardrail having seen it.
+fn reject_flag_like(field: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(v) if v.starts_with('-') => Err(format!(
+            "Parameter '{field}' must not start with '-' (got '{v}'): the worker CLI would read it as an option."
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn reject_flag_like_files(files: &[String]) -> Result<(), String> {
+    match files.iter().find(|f| f.starts_with('-')) {
+        Some(f) => Err(format!(
+            "Parameter 'files' must not contain a path starting with '-' (got '{f}'): the worker CLI would read it as an option. Write './{f}' instead."
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Resolve an MCP/CLI invocation against `AppConfig` and validate `cwd`.
 pub fn resolve_run_request(
     cfg: &AppConfig,
@@ -152,19 +173,28 @@ pub fn resolve_run_request(
         args.prompt
     };
 
+    let model = args.model.or_else(|| role.and_then(|r| r.model.clone()));
+    let cli_agent = args
+        .cli_agent
+        .or_else(|| role.and_then(|r| r.cli_agent.clone()));
+    let variant = args
+        .variant
+        .or_else(|| role.and_then(|r| r.variant.clone()));
+    reject_flag_like("model", model.as_deref())?;
+    reject_flag_like("cli_agent", cli_agent.as_deref())?;
+    reject_flag_like("variant", variant.as_deref())?;
+    reject_flag_like("session_id", args.session_id.as_deref())?;
+    reject_flag_like_files(&args.files)?;
+
     Ok(RunRequest {
         backend,
         agent_name: args.agent,
         system_prompt,
         prompt,
         cwd: cwd_path,
-        model: args.model.or_else(|| role.and_then(|r| r.model.clone())),
-        cli_agent: args
-            .cli_agent
-            .or_else(|| role.and_then(|r| r.cli_agent.clone())),
-        variant: args
-            .variant
-            .or_else(|| role.and_then(|r| r.variant.clone())),
+        model,
+        cli_agent,
+        variant,
         permission,
         files: args.files,
         session_id: args.session_id,
@@ -226,6 +256,7 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
     }
     validate_mcp_cwd(cfg, &cwd_path, "run_chain")?;
     validate_mcp_verify(cfg, args.verify.as_deref(), "run_chain")?;
+    reject_flag_like_files(&args.files)?;
     validate_mcp_files(cfg, &cwd_path, &args.files, "run_chain")?;
 
     let (pipeline_name, resolved_steps, default_stop, default_share_worktree) = match (
@@ -322,6 +353,22 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
             let fb_ctx = format!("{step_ctx} fallback");
             validate_mcp_backend(cfg, fb, &fb_ctx)?;
             validate_mcp_permission(cfg, fb, effective_perm, &fb_ctx)?;
+        }
+        for (field, own, from_role) in [
+            ("model", &step.model, role.and_then(|r| r.model.as_ref())),
+            (
+                "cli_agent",
+                &step.cli_agent,
+                role.and_then(|r| r.cli_agent.as_ref()),
+            ),
+            (
+                "variant",
+                &step.variant,
+                role.and_then(|r| r.variant.as_ref()),
+            ),
+        ] {
+            let value = own.as_ref().or(from_role).map(String::as_str);
+            reject_flag_like(field, value).map_err(|e| format!("{step_ctx}: {e}"))?;
         }
         let effective_worktree = step.worktree || args.worktree;
         validate_mcp_worktree(cfg, effective_perm, effective_worktree, &step_ctx)?;

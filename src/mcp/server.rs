@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -7,12 +8,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use super::jobs::JOBS;
+use super::policy::{validate_mcp_cwd, validate_mcp_worktree_action};
 use super::prepare::{PreparedRun, prepare_run};
 use super::schema::handle_tools_list;
 use crate::backends::{BackendKind, detect_all_backends, execute_backend};
 use crate::config::AppConfig;
 use crate::parallel::execute_parallel;
 use crate::pipeline::execute_pipeline;
+use crate::worktree;
 
 #[cfg(feature = "tui")]
 pub use super::prepare::fallback_for;
@@ -164,10 +167,17 @@ pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let cancels = InFlightCancels::default();
     let mut in_flight = tokio::task::JoinSet::new();
+    let stop = crate::shutdown::requested();
+    tokio::pin!(stop);
 
     loop {
         while in_flight.try_join_next().is_some() {}
-        let line = match read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES).await? {
+        let next = tokio::select! {
+            next = read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES) => next?,
+            // Same cleanup as a closed stdin; the half-read line no longer matters.
+            () = &mut stop => break,
+        };
+        let line = match next {
             BoundedLine::Eof => break,
             BoundedLine::TooLong => {
                 let err = jsonrpc_error(
@@ -505,8 +515,51 @@ async fn handle_tools_call_with_cancel(
                 Err(msg) => tool_error(msg),
             }
         }
+        "apply_worktree" | "discard_worktree" => match finish_worktree(cfg, name, raw_args).await {
+            Ok(payload) => tool_ok(payload),
+            Err(msg) => tool_error(msg),
+        },
         other => tool_error(format!("Unknown tool: {other}")),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct WorktreeActionArgs {
+    cwd: String,
+    worktree_path: String,
+}
+
+/// Apply or discard what a worktree run left behind.
+async fn finish_worktree(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<Value, String> {
+    let args: WorktreeActionArgs = serde_json::from_value(raw_args)
+        .map_err(|e| format!("Invalid arguments for {tool}: {e}"))?;
+    let applies = tool == "apply_worktree";
+    let cwd = Path::new(&args.cwd);
+    validate_mcp_worktree_action(cfg, applies, tool)?;
+    validate_mcp_cwd(cfg, cwd, tool)?;
+    let path = worktree::locate_worktree(&args.worktree_path).map_err(|e| format!("{e:#}"))?;
+
+    let (status, summary) = if applies {
+        let repo_root = worktree::repo_root_of(cwd)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        // The patch covers the whole repository, which may reach above `cwd`.
+        validate_mcp_cwd(cfg, &repo_root, tool)?;
+        let summary = worktree::apply_worktree_changes(&repo_root, &path)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        ("applied", summary)
+    } else {
+        worktree::discard_worktree(cwd, &path)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        ("discarded", "Worktree removed.".to_string())
+    };
+    Ok(json!({
+        "status": status,
+        "summary": summary,
+        "worktree_path": path.to_string_lossy(),
+    }))
 }
 
 async fn execute_prepared(cfg: &AppConfig, prepared: PreparedRun) -> Value {

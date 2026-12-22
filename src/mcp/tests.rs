@@ -46,7 +46,7 @@ async fn handles_initialize_ping_and_tools_list() {
     .await
     .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().any(|t| t["name"] == "list_pipelines"));
     assert!(tools.iter().any(|t| t["name"] == "run_chain"));
 }
@@ -1386,4 +1386,119 @@ fn in_flight_cancel_registry_cancels_matching_request_id() {
     registry.cancel_all();
     assert!(*rx2.borrow());
     registry.remove(&k2);
+}
+
+/// Option values reach the worker CLI as arguments of their own, so one that looks like a flag
+/// would be parsed as one and could smuggle in `--file`, `--dir` and the like.
+#[test]
+fn flag_like_values_are_rejected_on_every_run_tool() {
+    let mut cfg = AppConfig::default();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let smuggled = "--file=/outside/.env";
+
+    for field in ["model", "cli_agent", "variant", "session_id", "files"] {
+        let value = if field == "files" {
+            json!([smuggled])
+        } else {
+            json!(smuggled)
+        };
+
+        let mut agent = json!({ "backend": "opencode", "prompt": "hi", "cwd": cwd });
+        agent[field] = value.clone();
+        let err = prepare_run(&cfg, "run_agent", agent.clone()).err().unwrap();
+        assert!(err.contains(field) && err.contains("'-'"), "{field}: {err}");
+
+        let err = prepare_run(&cfg, "run_parallel", json!({ "tasks": [agent] }))
+            .err()
+            .unwrap();
+        assert!(err.contains(field) && err.contains("Task 1"), "{err}");
+
+        let mut chain = json!({
+            "steps": [{ "backend": "opencode" }, { "backend": "opencode" }],
+            "prompt": "hi",
+            "cwd": cwd,
+        });
+        match field {
+            "session_id" => continue,
+            "files" => chain["files"] = value,
+            _ => chain["steps"][1][field] = value,
+        }
+        let err = prepare_run(&cfg, "run_chain", chain).err().unwrap();
+        assert!(err.contains(field) && err.contains("'-'"), "{field}: {err}");
+    }
+
+    // A value that comes from a role (which a cloned project may define) is checked too.
+    cfg.agents.insert(
+        "smuggler".to_string(),
+        toml::from_str(&format!(
+            "backend = \"opencode\"\nvariant = \"{smuggled}\"\n"
+        ))
+        .unwrap(),
+    );
+    for (tool, args) in [
+        (
+            "run_agent",
+            json!({ "agent": "smuggler", "prompt": "hi", "cwd": cwd }),
+        ),
+        (
+            "run_chain",
+            json!({ "steps": [{ "agent": "smuggler" }], "prompt": "hi", "cwd": cwd }),
+        ),
+    ] {
+        let err = prepare_run(&cfg, tool, args).err().unwrap();
+        assert!(err.contains("variant"), "{tool}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn worktree_tools_follow_the_mcp_policy() {
+    async fn call(cfg: &AppConfig, tool: &str, args: Value) -> String {
+        let response = handle_jsonrpc_message(
+            cfg,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let args = json!({ "cwd": cwd, "worktree_path": "wt-0000000000" });
+
+    // No restriction in the way: the unknown worktree itself is the error.
+    let mut cfg = AppConfig::default();
+    for tool in ["apply_worktree", "discard_worktree"] {
+        let err = call(&cfg, tool, args.clone()).await;
+        assert!(err.contains("wt-0000000000"), "{tool}: {err}");
+        let err = call(&cfg, tool, json!({ "cwd": cwd })).await;
+        assert!(err.contains("worktree_path"), "{tool}: {err}");
+    }
+
+    // `require_worktree` promises that MCP calls leave the checkout alone.
+    cfg.mcp.require_worktree = true;
+    let err = call(&cfg, "apply_worktree", args.clone()).await;
+    assert!(err.contains("require_worktree"), "{err}");
+    let err = call(&cfg, "discard_worktree", args.clone()).await;
+    assert!(!err.contains("require_worktree"), "{err}");
+
+    cfg.mcp.require_worktree = false;
+    cfg.mcp.max_permission = PermissionMode::ReadOnly;
+    for tool in ["apply_worktree", "discard_worktree"] {
+        let err = call(&cfg, tool, args.clone()).await;
+        assert!(err.contains("max_permission"), "{tool}: {err}");
+    }
+
+    cfg.mcp.max_permission = PermissionMode::SafeEdit;
+    let elsewhere = tempfile::tempdir().unwrap();
+    cfg.mcp.allowed_roots = vec![elsewhere.path().to_path_buf()];
+    for tool in ["apply_worktree", "discard_worktree"] {
+        let err = call(&cfg, tool, args.clone()).await;
+        assert!(err.contains("allowed_roots"), "{tool}: {err}");
+    }
 }

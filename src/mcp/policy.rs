@@ -143,6 +143,27 @@ pub(super) fn validate_mcp_cwd(
     Ok(())
 }
 
+/// Guard for `apply_worktree` and `discard_worktree`: `applies` is true for the one that writes
+/// to the user's checkout.
+pub(super) fn validate_mcp_worktree_action(
+    cfg: &AppConfig,
+    applies: bool,
+    context: &str,
+) -> std::result::Result<(), String> {
+    if cfg.mcp.max_permission < PermissionMode::SafeEdit {
+        return Err(format!(
+            "{context}: changes files, which exceeds [mcp] max_permission '{}' in freemux.toml.",
+            cfg.mcp.max_permission
+        ));
+    }
+    if applies && cfg.mcp.require_worktree {
+        return Err(format!(
+            "{context}: [mcp] require_worktree = true in freemux.toml keeps MCP calls out of the working tree. The user can run `freemux worktree apply <id>` instead."
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_mcp_backend(
     cfg: &AppConfig,
     backend: BackendKind,

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    format_timeout_message, resolve_cli_or_install_dir,
+    format_timeout_message, prompt_argument, resolve_cli_or_install_dir,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::ResolvedCommand;
@@ -114,8 +114,11 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
 /// Build `kiro-cli chat` arguments for a non-interactive JSON Lines run on the v3 engine
 /// (the v2 engine that headless runs default to does not use workspace tools reliably).
 pub fn build_kiro_args(req: &RunRequest) -> Vec<String> {
-    let formatted_prompt =
-        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
+    let formatted_prompt = prompt_argument(format_prompt_with_files(
+        req.system_prompt.as_deref(),
+        &req.prompt,
+        &req.files,
+    ));
 
     let mut args = vec![
         "chat".to_string(),
