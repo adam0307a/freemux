@@ -442,6 +442,7 @@ pub async fn run_verify(
         cwd: cwd.to_path_buf(),
         env,
         timeout: Duration::from_secs(timeout_sec),
+        idle_timeout: Duration::ZERO,
         max_output_bytes: MAX_VERIFY_OUTPUT_BYTES,
         stdin: None,
         events: None,

@@ -1,6 +1,7 @@
 [defaults]
 permission = "read-only"
 timeout_sec = 0 # 0 = no timeout
+idle_timeout_sec = 0 # 0 = disabled; resets on stdout/stderr activity
 isolate_state = true
 # verify = "cargo test" # run inside every worktree diff; a failing check marks the run verify_failed
 # verify_retries = 2 # hand a failing check back to the same worker to fix (default 2, max 5, 0 = off)

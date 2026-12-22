@@ -401,6 +401,11 @@ impl App {
                 Some(system_prompt)
             },
             timeout_sec: timeout,
+            idle_timeout_sec: draft
+                .original
+                .as_deref()
+                .and_then(|orig| self.cfg.agents.get(orig))
+                .and_then(|existing| existing.idle_timeout_sec),
             isolate_state: match draft.isolate_idx {
                 1 => Some(true),
                 2 => Some(false),

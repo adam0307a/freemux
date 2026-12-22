@@ -175,6 +175,7 @@ mod tests {
             files: Vec::new(),
             session_id: None,
             timeout_sec: 5,
+            idle_timeout_sec: 0,
             isolate_state: true,
             fallback: Vec::new(),
             worktree: true,

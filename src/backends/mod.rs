@@ -391,6 +391,7 @@ pub struct RunRequest {
     pub files: Vec<String>,
     pub session_id: Option<String>,
     pub timeout_sec: u64,
+    pub idle_timeout_sec: u64,
     pub isolate_state: bool,
     /// Ordered fallback backends tried automatically when the primary backend fails.
     pub fallback: Vec<BackendKind>,
@@ -410,6 +411,15 @@ pub struct RunRequest {
     /// Optional sink for questions the agent asks mid-run (used by the TUI).
     /// Backends that cannot surface questions ignore it.
     pub questions: Option<crate::question::QuestionSink>,
+}
+
+/// Failure summary recorded when a backend in a fallback chain does not succeed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttemptFailure {
+    pub backend: BackendKind,
+    pub status: String,
+    pub reason: String,
+    pub elapsed_ms: u64,
 }
 
 /// Normalized execution result returned to MCP callers and CLI output.
@@ -433,6 +443,8 @@ pub struct RunResult {
     pub fallback_from: Option<BackendKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempted_backends: Vec<BackendKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_failures: Vec<AttemptFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeDiff>,
 }
@@ -507,6 +519,50 @@ pub fn format_prompt(system_prompt: Option<&str>, prompt: &str) -> String {
         }
         _ => prompt.to_string(),
     }
+}
+
+/// Format a consistent wall-clock or inactivity timeout message with optional partial output.
+pub(crate) fn format_timeout_message(
+    timeout_sec: u64,
+    idle_timeout_sec: u64,
+    output: &crate::process::ProcessOutput,
+    partial: &str,
+) -> String {
+    let header = if output.idle_timed_out {
+        format!("Timed out after {idle_timeout_sec}s of inactivity")
+    } else {
+        format!("Timed out after {timeout_sec}s")
+    };
+    let trimmed = partial.trim();
+    if trimmed.is_empty() {
+        header
+    } else {
+        format!("{header}. Partial output:\n{trimmed}")
+    }
+}
+
+fn truncate_reason(raw: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn summarize_attempt_failure(res: &RunResult) -> String {
+    if let Some(line) = res.result.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return truncate_reason(line);
+    }
+    if let Some(stderr) = res.stderr_excerpt.as_deref()
+        && let Some(line) = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty())
+    {
+        return truncate_reason(line);
+    }
+    format!("exit code {:?}", res.exit_code)
 }
 
 /// Trim stderr down to a concise tail excerpt for diagnostics.
@@ -688,6 +744,7 @@ pub(crate) async fn execute_backend_with_worktree(
     let chain = build_fallback_chain(primary, &req.fallback);
     let mut attempted = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut attempt_failures: Vec<AttemptFailure> = Vec::new();
     let mut last_result: Option<RunResult> = None;
     let mut last_err: Option<anyhow::Error> = None;
 
@@ -703,6 +760,12 @@ pub(crate) async fn execute_backend_with_worktree(
                 )));
             }
             skipped.push(format!("{candidate} ({hint})"));
+            attempt_failures.push(AttemptFailure {
+                backend: candidate,
+                status: "quota_exhausted".to_string(),
+                reason: hint,
+                elapsed_ms: 0,
+            });
             continue;
         }
         if idx > 0 {
@@ -736,8 +799,14 @@ pub(crate) async fn execute_backend_with_worktree(
             if let Some(tx) = &req.events
                 && let Some(prev) = attempted.last()
             {
+                let detail = attempt_failures
+                    .iter()
+                    .rev()
+                    .find(|f| f.backend == *prev)
+                    .map(|f| format!(" ({}: {})", f.status, f.reason))
+                    .unwrap_or_default();
                 let _ = tx.send(ProcessEvent::Stderr(format!(
-                    "[fallback] {prev} failed — retrying with {candidate} (auto default model)\n"
+                    "[fallback] {prev} failed{detail} — retrying with {candidate} (auto default model)\n"
                 )));
             }
         }
@@ -766,10 +835,22 @@ pub(crate) async fn execute_backend_with_worktree(
                 break;
             }
             Ok(res) => {
+                attempt_failures.push(AttemptFailure {
+                    backend: candidate,
+                    status: res.status.clone(),
+                    reason: summarize_attempt_failure(&res),
+                    elapsed_ms: res.execution_time_ms,
+                });
                 last_result = Some(res);
                 last_err = None;
             }
             Err(err) => {
+                attempt_failures.push(AttemptFailure {
+                    backend: candidate,
+                    status: "error".to_string(),
+                    reason: truncate_reason(&format!("{err:#}")),
+                    elapsed_ms: 0,
+                });
                 last_err = Some(err);
             }
         }
@@ -799,6 +880,7 @@ pub(crate) async fn execute_backend_with_worktree(
 
     if attempted.len() > 1 || !skipped.is_empty() {
         final_result.attempted_backends = attempted;
+        final_result.attempt_failures = attempt_failures;
         if final_result.backend != primary {
             final_result.fallback_from = Some(primary);
         }
@@ -1052,6 +1134,7 @@ impl VerifyRetryHost for WorktreeVerifyHost<'_> {
         };
 
         next.attempted_backends = std::mem::take(&mut self.result.attempted_backends);
+        next.attempt_failures = std::mem::take(&mut self.result.attempt_failures);
         next.fallback_from = self.result.fallback_from;
         next.execution_time_ms += self.result.execution_time_ms;
         let clean = next.status == "success";
@@ -1149,6 +1232,7 @@ mod tests {
             stderr_excerpt: stderr.map(String::from),
             fallback_from: None,
             attempted_backends: Vec::new(),
+            attempt_failures: Vec::new(),
             worktree: None,
         }
     }
@@ -1213,6 +1297,7 @@ mod tests {
             files: Vec::new(),
             session_id: None,
             timeout_sec: 5,
+            idle_timeout_sec: 0,
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,
@@ -1461,5 +1546,61 @@ mod tests {
         assert!(!BackendKind::Opencode.capabilities().safe_edit_allows_shell);
         assert!(!BackendKind::Codex.capabilities().safe_edit_allows_shell);
         assert!(!BackendKind::Claude.capabilities().safe_edit_allows_shell);
+    }
+
+    #[test]
+    fn format_timeout_message_distinguishes_wall_clock_and_idle() {
+        let wall_out = crate::process::ProcessOutput {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            idle_timed_out: false,
+            elapsed_ms: 240_000,
+        };
+        assert_eq!(
+            format_timeout_message(240, 90, &wall_out, ""),
+            "Timed out after 240s"
+        );
+
+        let idle_out = crate::process::ProcessOutput {
+            idle_timed_out: true,
+            ..wall_out
+        };
+        assert_eq!(
+            format_timeout_message(240, 90, &idle_out, "partial text"),
+            "Timed out after 90s of inactivity. Partial output:\npartial text"
+        );
+        assert_eq!(
+            format_timeout_message(240, 30, &idle_out, "   "),
+            "Timed out after 30s of inactivity"
+        );
+    }
+
+    #[test]
+    fn attempt_failure_summary_truncates_utf8_and_serializes_conditionally() {
+        let mut empty_res = result_with("success", None);
+        let empty_json = serde_json::to_value(&empty_res).unwrap();
+        assert!(empty_json.get("attempt_failures").is_none());
+
+        empty_res.status = "error".to_string();
+        empty_res.result = "ş".repeat(300);
+        let summary = summarize_attempt_failure(&empty_res);
+        assert!(summary.ends_with("..."));
+        assert!(summary.chars().count() <= 243);
+
+        let mut stderr_res = result_with("error", Some("first\nsecond line error"));
+        stderr_res.result.clear();
+        assert_eq!(summarize_attempt_failure(&stderr_res), "second line error");
+
+        empty_res.attempt_failures.push(AttemptFailure {
+            backend: BackendKind::Codex,
+            status: "timeout".to_string(),
+            reason: "Timed out after 90s of inactivity".to_string(),
+            elapsed_ms: 90_000,
+        });
+        let populated = serde_json::to_value(&empty_res).unwrap();
+        assert_eq!(populated["attempt_failures"][0]["backend"], "codex");
+        assert_eq!(populated["attempt_failures"][0]["status"], "timeout");
     }
 }

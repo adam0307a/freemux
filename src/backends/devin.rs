@@ -15,7 +15,7 @@ impl Drop for TempFileGuard {
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    resolve_cli_or_install_dir,
+    format_timeout_message, resolve_cli_or_install_dir,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::ResolvedCommand;
@@ -59,6 +59,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         cwd: req.cwd,
         env: Vec::new(),
         timeout: Duration::from_secs(req.timeout_sec),
+        idle_timeout: Duration::from_secs(req.idle_timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
         stdin: Some(stdin_prompt),
         events: req.events.clone(),
@@ -76,25 +77,20 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let session_id = meta.session_id.or(req.session_id);
 
     if output.timed_out {
+        let result = format_timeout_message(req.timeout_sec, req.idle_timeout_sec, &output, &text);
         return Ok(RunResult {
             status: "timeout".to_string(),
             backend: BackendKind::Devin,
             agent: req.agent_name,
             model,
-            result: if text.is_empty() {
-                format!("Timed out after {}s", req.timeout_sec)
-            } else {
-                format!(
-                    "Timed out after {}s. Partial output:\n{}",
-                    req.timeout_sec, text
-                )
-            },
+            result,
             session_id,
             exit_code: output.exit_code,
             execution_time_ms: output.elapsed_ms,
             stderr_excerpt,
             fallback_from: None,
             attempted_backends: Vec::new(),
+            attempt_failures: Vec::new(),
             worktree: None,
         });
     }
@@ -123,6 +119,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         stderr_excerpt,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     })
 }
@@ -201,6 +198,7 @@ mod tests {
             files: Vec::new(),
             session_id: Some("quill-honesty".to_string()),
             timeout_sec: 60,
+            idle_timeout_sec: 0,
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,

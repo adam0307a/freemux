@@ -154,6 +154,7 @@ impl App {
                 Some(session.trim().to_string())
             },
             timeout_sec: None,
+            idle_timeout_sec: None,
             isolate_state: None,
             fallback: Vec::new(),
             worktree: self.worktree_enabled,
@@ -503,6 +504,7 @@ impl App {
             text,
             fallback_from,
             attempted_backends,
+            attempt_failures,
             worktree_diff,
         ) = match result {
             Ok(mut res) => {
@@ -518,6 +520,7 @@ impl App {
                     res.result.clone(),
                     res.fallback_from,
                     res.attempted_backends.clone(),
+                    res.attempt_failures.clone(),
                     res.worktree.clone(),
                 )
             }
@@ -529,6 +532,7 @@ impl App {
                 0,
                 err,
                 None,
+                Vec::new(),
                 Vec::new(),
                 None,
             ),
@@ -586,6 +590,7 @@ impl App {
             stderr_excerpt: None,
             fallback_from,
             attempted_backends,
+            attempt_failures,
             worktree: worktree_diff,
         });
         self.result_prompt = prompt.clone();

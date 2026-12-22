@@ -102,7 +102,7 @@ claude mcp add freemux -- /path/to/freemux serve
 
 - `list_backends` — Detects installed CLI backends, capabilities (`prompt_stdin`, `files`, `worktree`, etc.), binary/shim resolution, and live `quota` status.
 - `list_agents` — Lists configured worker roles from `freemux.toml`.
-- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `background`). Backends with `prompt_stdin` receive prompts over `stdin` (`opencode`/`kilo` spill oversized prompts to temp `-f` files).
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `idle_timeout_sec`, `background`). Backends with `prompt_stdin` receive prompts over `stdin` (`opencode`/`kilo` spill oversized prompts to temp `-f` files).
 - `list_pipelines` / `run_chain` — Lists and runs sequential output → input pipelines (`steps`, `pipeline`, `worktree`, `share_worktree` defaulting to `true`, `verify`, `background`).
 - `run_parallel` — Runs independent tasks concurrently (`tasks` and/or `backends` shorthand, shared `prompt`/`cwd`/`permission`/`worktree`/`verify`, `max_concurrency`, `background`).
 - `job_status` / `job_result` / `cancel_job` — Track, collect (`wait_sec` up to 300) and cancel background jobs; standard MCP `notifications/cancelled` also cancels in-flight synchronous tool requests, and JSON-RPC 2.0 envelopes are strictly validated. Jobs live in memory only while `freemux serve` runs.
@@ -119,6 +119,7 @@ Create roles visually inside `freemux tui` (`F2 Roles` → `t` for built-in temp
 [defaults]
 permission = "read-only"
 timeout_sec = 0 # 0 = no timeout
+idle_timeout_sec = 0 # 0 = disabled; resets on stdout/stderr activity
 isolate_state = true
 # fallback = ["kilo", "cline", "deepseek"]
 # verify = "cargo test" # checked inside every worktree diff

@@ -133,6 +133,11 @@ fn run_agent_schema() -> Value {
                     "minimum": 0,
                     "description": "Optional execution timeout in seconds (0 = no timeout, default)."
                 },
+                "idle_timeout_sec": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional inactivity timeout in seconds (0 = disabled, default). Resets whenever stdout/stderr emits output."
+                },
                 "isolate_state": {
                     "type": "boolean",
                     "description": "Isolate OpenCode XDG data/state directories to avoid DB locks with running desktop instances."
@@ -206,6 +211,7 @@ fn run_chain_schema() -> Value {
                                         "description": "Optional template with {{input}}, {{prev}}, {{prev_diff}}, {{step.N}}, {{steps.<name>}}."
                                     },
                                     "timeout_sec": { "type": "integer", "minimum": 0 },
+                                    "idle_timeout_sec": { "type": "integer", "minimum": 0 },
                                     "isolate_state": { "type": "boolean" },
                                     "fallback": {
                                         "type": "array",
@@ -283,6 +289,7 @@ fn run_parallel_schema() -> Value {
                 "permission": { "type": "string", "enum": ["read-only", "safe-edit", "yolo"] },
                 "files": { "type": "array", "items": { "type": "string" } },
                 "timeout_sec": { "type": "integer", "minimum": 0 },
+                "idle_timeout_sec": { "type": "integer", "minimum": 0 },
                 "isolate_state": { "type": "boolean", "description": "Isolate OpenCode XDG data/state directories across tasks." },
                 "fallback": {
                     "type": "array",

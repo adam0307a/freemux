@@ -360,6 +360,7 @@ fn focused_chat_is_default_shows_options_badge_and_renders_multiple_turns() {
             stderr_excerpt: None,
             fallback_from: None,
             attempted_backends: Vec::new(),
+            attempt_failures: Vec::new(),
             worktree: None,
         }))));
     }
@@ -418,6 +419,7 @@ fn mascot_stays_visible_after_run_and_resizes_with_f9() {
         stderr_excerpt: None,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     }))));
 
@@ -449,6 +451,7 @@ fn finished_run_renders_result_and_history() {
         stderr_excerpt: None,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     };
     app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));

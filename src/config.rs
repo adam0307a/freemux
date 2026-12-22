@@ -70,6 +70,8 @@ pub struct PipelineStepConfig {
     pub permission: Option<PermissionMode>,
     pub prompt: Option<String>,
     pub timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_sec: Option<u64>,
     pub isolate_state: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<BackendKind>,
@@ -86,6 +88,8 @@ pub struct PipelineStepConfig {
 pub struct DefaultsConfig {
     pub permission: PermissionMode,
     pub timeout_sec: u64,
+    #[serde(default)]
+    pub idle_timeout_sec: u64,
     pub isolate_state: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<BackendKind>,
@@ -104,6 +108,7 @@ impl Default for DefaultsConfig {
         Self {
             permission: PermissionMode::ReadOnly,
             timeout_sec: 0,
+            idle_timeout_sec: 0,
             isolate_state: true,
             fallback: Vec::new(),
             verify: None,
@@ -190,6 +195,8 @@ pub struct AgentRoleConfig {
     pub prompt_file: Option<PathBuf>,
     pub system_prompt: Option<String>,
     pub timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_sec: Option<u64>,
     pub isolate_state: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<BackendKind>,

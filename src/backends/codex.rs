@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
-    is_image_path,
+    format_timeout_message, is_image_path,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::resolve_cli;
@@ -39,9 +39,14 @@ pub fn build_codex_invocation(req: &RunRequest) -> (Vec<String>, String) {
         PermissionMode::ReadOnly => {
             args.push("--sandbox".to_string());
             args.push("read-only".to_string());
+            args.push("-c".to_string());
+            args.push("approval_policy=\"never\"".to_string());
         }
         PermissionMode::SafeEdit => {
-            args.push("--full-auto".to_string());
+            args.push("--sandbox".to_string());
+            args.push("workspace-write".to_string());
+            args.push("-c".to_string());
+            args.push("approval_policy=\"never\"".to_string());
         }
         PermissionMode::Yolo => {
             args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
@@ -65,6 +70,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         cwd: req.cwd,
         env: Vec::new(),
         timeout: Duration::from_secs(req.timeout_sec),
+        idle_timeout: Duration::from_secs(req.idle_timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
         stdin: Some(stdin_prompt),
         events: req.events.clone(),
@@ -76,25 +82,21 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let stderr_excerpt = excerpt_stderr(&output.stderr);
 
     if output.timed_out {
+        let result =
+            format_timeout_message(req.timeout_sec, req.idle_timeout_sec, &output, &parsed.text);
         return Ok(RunResult {
             status: "timeout".to_string(),
             backend: BackendKind::Codex,
             agent: req.agent_name,
             model: req.model,
-            result: if parsed.text.is_empty() {
-                format!("Timed out after {}s", req.timeout_sec)
-            } else {
-                format!(
-                    "Timed out after {}s. Partial output:\n{}",
-                    req.timeout_sec, parsed.text
-                )
-            },
+            result,
             session_id: parsed.session_id.or(req.session_id),
             exit_code: output.exit_code,
             execution_time_ms: output.elapsed_ms,
             stderr_excerpt,
             fallback_from: None,
             attempted_backends: Vec::new(),
+            attempt_failures: Vec::new(),
             worktree: None,
         });
     }
@@ -127,6 +129,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         stderr_excerpt,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     })
 }
@@ -195,6 +198,7 @@ mod tests {
             files: vec!["shot.png".to_string(), "src/lib.rs".to_string()],
             session_id: None,
             timeout_sec: 60,
+            idle_timeout_sec: 0,
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,
@@ -207,11 +211,52 @@ mod tests {
         let (args, stdin) = build_codex_invocation(&req);
         assert_eq!(args.last().map(String::as_str), Some("-"));
         assert!(args.windows(2).any(|w| w == ["-i", "shot.png"]));
-        assert!(args.contains(&"--full-auto".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
+        assert!(!args.contains(&"--full-auto".to_string()));
         assert!(!args.iter().any(|a| a.contains("Audit lib.rs")));
         assert!(stdin.contains("Audit lib.rs"));
         assert!(stdin.contains("src/lib.rs"));
         assert!(!stdin.contains("shot.png"));
+    }
+
+    #[test]
+    fn builds_codex_read_only_invocation_with_never_approval() {
+        let req = RunRequest {
+            backend: BackendKind::Codex,
+            agent_name: None,
+            system_prompt: None,
+            prompt: "Inspect code".to_string(),
+            cwd: PathBuf::from("E:/freemux"),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: Vec::new(),
+            session_id: None,
+            timeout_sec: 60,
+            idle_timeout_sec: 0,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            verify_retries: 0,
+            events: None,
+            cancel: None,
+            questions: None,
+        };
+        let (args, _) = build_codex_invocation(&req);
+        assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
     }
 
     #[test]

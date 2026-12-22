@@ -409,6 +409,7 @@ fn mcp_permission_ceiling_blocks_yolo_by_default_across_run_tools() {
             prompt_file: None,
             system_prompt: None,
             timeout_sec: None,
+            idle_timeout_sec: None,
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,
@@ -1176,6 +1177,7 @@ fn tool_schemas_stay_in_sync_with_serde_args() {
             files: vec!["f".into()],
             session_id: Some("s".into()),
             timeout_sec: Some(10),
+            idle_timeout_sec: Some(30),
             isolate_state: Some(true),
             fallback: vec![BackendKind::Claude],
             worktree: true,
@@ -1218,6 +1220,7 @@ fn tool_schemas_stay_in_sync_with_serde_args() {
             permission: Some(PermissionMode::ReadOnly),
             prompt: Some("p".into()),
             timeout_sec: Some(5),
+            idle_timeout_sec: Some(20),
             isolate_state: Some(true),
             fallback: vec![BackendKind::Claude],
             worktree: true,
@@ -1248,6 +1251,93 @@ fn tool_schemas_stay_in_sync_with_serde_args() {
         run_parallel_keys, parallel_serde_keys,
         "run_parallel schema drift"
     );
+}
+
+#[test]
+fn idle_timeout_resolves_explicit_then_role_then_default_and_inherits_in_parallel() {
+    let mut cfg = AppConfig::default();
+    cfg.defaults.idle_timeout_sec = 120;
+    cfg.agents.insert(
+        "long_worker".to_string(),
+        crate::config::AgentRoleConfig {
+            description: None,
+            backend: BackendKind::Opencode,
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: Some(PermissionMode::ReadOnly),
+            prompt_file: None,
+            system_prompt: None,
+            timeout_sec: None,
+            idle_timeout_sec: Some(90),
+            isolate_state: None,
+            fallback: Vec::new(),
+            source_dir: None,
+            from_untrusted_project: false,
+        },
+    );
+
+    let from_role = resolve_run_request(
+        &cfg,
+        RunAgentArgs {
+            agent: Some("long_worker".into()),
+            backend: None,
+            prompt: "scan".into(),
+            cwd: ".".into(),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: None,
+            files: vec![],
+            session_id: None,
+            timeout_sec: None,
+            idle_timeout_sec: None,
+            isolate_state: None,
+            fallback: vec![],
+            worktree: false,
+            verify: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(from_role.idle_timeout_sec, 90);
+
+    let explicit = resolve_run_request(
+        &cfg,
+        RunAgentArgs {
+            agent: Some("long_worker".into()),
+            backend: None,
+            prompt: "scan".into(),
+            cwd: ".".into(),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: None,
+            files: vec![],
+            session_id: None,
+            timeout_sec: None,
+            idle_timeout_sec: Some(45),
+            isolate_state: None,
+            fallback: vec![],
+            worktree: false,
+            verify: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit.idle_timeout_sec, 45);
+
+    let parallel = prepare_parallel(
+        &cfg,
+        json!({
+            "prompt": "check",
+            "cwd": ".",
+            "idle_timeout_sec": 75,
+            "backends": ["opencode", "claude"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(parallel.tasks.len(), 2);
+    assert_eq!(parallel.tasks[0].request.idle_timeout_sec, 75);
+    assert_eq!(parallel.tasks[1].request.idle_timeout_sec, 75);
 }
 
 #[tokio::test]

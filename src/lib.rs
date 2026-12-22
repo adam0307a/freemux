@@ -127,6 +127,9 @@ enum Commands {
         /// Optional execution timeout in seconds (0 = no timeout, default)
         #[arg(long)]
         timeout: Option<u64>,
+        /// Optional inactivity timeout in seconds (0 = disabled, default; resets on output)
+        #[arg(long)]
+        idle_timeout: Option<u64>,
         #[arg(long)]
         no_isolate: bool,
         /// Ordered fallback backends tried automatically on failure (comma-separated or repeatable)
@@ -199,6 +202,9 @@ enum Commands {
         /// Optional per-task timeout in seconds (0 = no timeout, default)
         #[arg(long)]
         timeout: Option<u64>,
+        /// Optional per-task inactivity timeout in seconds (0 = disabled, default; resets on output)
+        #[arg(long)]
+        idle_timeout: Option<u64>,
         /// Run every task in its own isolated git worktree
         #[arg(long)]
         worktree: bool,
@@ -473,6 +479,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
             files,
             session,
             timeout,
+            idle_timeout,
             no_isolate,
             fallback,
             worktree,
@@ -499,6 +506,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                     files,
                     session_id: session,
                     timeout_sec: timeout,
+                    idle_timeout_sec: idle_timeout,
                     isolate_state: if no_isolate { Some(false) } else { None },
                     fallback,
                     worktree,
@@ -534,6 +542,12 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                 }
                 if let Some(orig) = result.fallback_from {
                     eprintln!("[freemux] fallback: {} -> {}", orig, result.backend);
+                    for failure in &result.attempt_failures {
+                        eprintln!(
+                            "[freemux]   {} ({}, {} ms): {}",
+                            failure.backend, failure.status, failure.elapsed_ms, failure.reason
+                        );
+                    }
                 }
                 if let Some(sid) = result.session_id {
                     eprintln!(
@@ -557,6 +571,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
             cwd,
             files,
             timeout,
+            idle_timeout,
             worktree,
             verify,
             max_concurrency,
@@ -601,6 +616,7 @@ pub async fn run(entry: Entry) -> Result<std::process::ExitCode> {
                         files: files.clone(),
                         session_id: None,
                         timeout_sec: timeout,
+                        idle_timeout_sec: idle_timeout,
                         isolate_state: None,
                         fallback: Vec::new(),
                         worktree,

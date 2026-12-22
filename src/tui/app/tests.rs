@@ -724,6 +724,7 @@ fn finished_run_is_recorded_in_history() {
         stderr_excerpt: None,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     };
     app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));
@@ -760,6 +761,7 @@ fn cancelled_run_overrides_status() {
         stderr_excerpt: None,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     };
     app.handle_run_event(RunEvent::Finished(Box::new(Ok(result))));
@@ -1637,6 +1639,7 @@ fn persist_config_excludes_untrusted_project_roles_and_pipelines() {
             prompt_file: None,
             system_prompt: Some("untrusted".to_string()),
             timeout_sec: None,
+            idle_timeout_sec: None,
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,
@@ -1694,6 +1697,7 @@ fn diff_modal_apply_and_discard_events_update_state_and_status() {
         stderr_excerpt: None,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: Some(diff),
     });
 

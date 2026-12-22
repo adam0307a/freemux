@@ -31,6 +31,7 @@ impl RoleTemplate {
             prompt_file: None,
             system_prompt: Some(self.system_prompt.to_string()),
             timeout_sec: None,
+            idle_timeout_sec: None,
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,
@@ -378,6 +379,12 @@ pub fn parse_markdown_role(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v >= 5);
 
+    let idle_timeout_sec = frontmatter
+        .get("idle_timeout_sec")
+        .or_else(|| frontmatter.get("idle_timeout"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 5);
+
     let system_prompt = {
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -399,6 +406,7 @@ pub fn parse_markdown_role(
             prompt_file: None,
             system_prompt,
             timeout_sec,
+            idle_timeout_sec,
             isolate_state: None,
             fallback: Vec::new(),
             source_dir: None,

@@ -15,7 +15,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::backends::{
-    BackendKind, PermissionMode, RunResult, execute_backend, execute_backend_with_worktree,
+    AttemptFailure, BackendKind, PermissionMode, RunResult, execute_backend,
+    execute_backend_with_worktree,
 };
 use crate::config::{AppConfig, PipelineConfig, PipelineStepConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
@@ -65,6 +66,8 @@ pub struct PipelineStepResult {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_from: Option<BackendKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_failures: Vec<AttemptFailure>,
     pub result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_excerpt: Option<String>,
@@ -140,6 +143,11 @@ impl PipelineResult {
         let model = last.and_then(|s| s.model.clone());
         let session_id = last.and_then(|s| s.session_id.clone());
         let fallback_from = last.and_then(|s| s.fallback_from);
+        let attempt_failures: Vec<AttemptFailure> = self
+            .steps
+            .iter()
+            .flat_map(|s| s.attempt_failures.iter().cloned())
+            .collect();
         let worktree = self
             .worktree
             .clone()
@@ -172,6 +180,7 @@ impl PipelineResult {
             stderr_excerpt: last.and_then(|s| s.stderr_excerpt.clone()),
             fallback_from,
             attempted_backends: self.steps.iter().map(|s| s.backend).collect(),
+            attempt_failures,
             worktree,
         }
     }
@@ -310,6 +319,7 @@ pub fn parse_step_spec(
         permission,
         prompt,
         timeout_sec: None,
+        idle_timeout_sec: None,
         isolate_state: None,
         fallback: Vec::new(),
         worktree: false,
@@ -788,6 +798,7 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
             files: combined_files,
             session_id: None,
             timeout_sec: step.timeout_sec,
+            idle_timeout_sec: step.idle_timeout_sec,
             isolate_state: step.isolate_state,
             fallback: step.fallback.clone(),
             worktree: step_uses_worktree,
@@ -867,6 +878,7 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
             execution_time_ms: u128::from(res.execution_time_ms),
             session_id: res.session_id,
             fallback_from: res.fallback_from,
+            attempt_failures: res.attempt_failures,
             result: res.result,
             stderr_excerpt: res.stderr_excerpt,
             worktree: res.worktree,
@@ -958,6 +970,7 @@ mod tests {
                 prompt_file: None,
                 system_prompt: None,
                 timeout_sec: None,
+                idle_timeout_sec: None,
                 isolate_state: None,
                 fallback: Vec::new(),
                 source_dir: None,
@@ -976,6 +989,7 @@ mod tests {
                 prompt_file: None,
                 system_prompt: None,
                 timeout_sec: None,
+                idle_timeout_sec: None,
                 isolate_state: None,
                 fallback: Vec::new(),
                 source_dir: None,
@@ -1058,6 +1072,7 @@ mod tests {
             execution_time_ms: 1200,
             session_id: None,
             fallback_from: None,
+            attempt_failures: Vec::new(),
             result: "Bug in src/lib.rs:42".to_string(),
             stderr_excerpt: None,
             worktree: Some(WorktreeDiff {
@@ -1136,6 +1151,7 @@ mod tests {
                     execution_time_ms: 1400,
                     session_id: Some("s1".to_string()),
                     fallback_from: None,
+                    attempt_failures: Vec::new(),
                     result: "Issue found".to_string(),
                     stderr_excerpt: None,
                     worktree: None,
@@ -1150,6 +1166,7 @@ mod tests {
                     execution_time_ms: 2000,
                     session_id: Some("s2".to_string()),
                     fallback_from: None,
+                    attempt_failures: Vec::new(),
                     result: "Patched safely".to_string(),
                     stderr_excerpt: None,
                     worktree: Some(wt),
@@ -1212,6 +1229,7 @@ mod tests {
                 execution_time_ms: 500,
                 session_id: None,
                 fallback_from: None,
+                attempt_failures: Vec::new(),
                 result: "Found bug A".to_string(),
                 stderr_excerpt: None,
                 worktree: None,
@@ -1226,6 +1244,7 @@ mod tests {
                 execution_time_ms: 800,
                 session_id: None,
                 fallback_from: None,
+                attempt_failures: Vec::new(),
                 result: "Patched bug A".to_string(),
                 stderr_excerpt: None,
                 worktree: Some(WorktreeDiff {
@@ -1282,6 +1301,7 @@ mod tests {
             execution_time_ms: 100,
             session_id: None,
             fallback_from: None,
+            attempt_failures: Vec::new(),
             result: "Found {{input}} and {{prev_diff}}".to_string(),
             stderr_excerpt: None,
             worktree: None,
@@ -1326,6 +1346,7 @@ mod tests {
             execution_time_ms: 100,
             session_id: None,
             fallback_from: None,
+            attempt_failures: Vec::new(),
             result: big_result,
             stderr_excerpt: None,
             worktree: Some(WorktreeDiff {
@@ -1388,6 +1409,7 @@ mod tests {
             execution_time_ms: 50,
             session_id: None,
             fallback_from: None,
+            attempt_failures: Vec::new(),
             result: "done".to_string(),
             stderr_excerpt: None,
             worktree: None,
@@ -1450,6 +1472,7 @@ mod tests {
                     execution_time_ms: 100,
                     session_id: None,
                     fallback_from: None,
+                    attempt_failures: Vec::new(),
                     result: "step 1 done".to_string(),
                     stderr_excerpt: None,
                     worktree: None,
@@ -1464,6 +1487,7 @@ mod tests {
                     execution_time_ms: 100,
                     session_id: None,
                     fallback_from: None,
+                    attempt_failures: Vec::new(),
                     result: "ok".to_string(),
                     stderr_excerpt: None,
                     worktree: Some(step_wt),

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -38,6 +40,8 @@ pub struct SpawnSpec {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
+    /// Optional inactivity timeout (`Duration::ZERO` disables). Resets whenever stdout/stderr emits bytes.
+    pub idle_timeout: Duration,
     pub max_output_bytes: usize,
     /// Optional UTF-8 payload streamed to the child's `stdin` before EOF.
     pub stdin: Option<String>,
@@ -54,6 +58,7 @@ pub struct ProcessOutput {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub idle_timed_out: bool,
     pub elapsed_ms: u64,
 }
 
@@ -178,13 +183,29 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
     let stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
 
     let cap = spec.max_output_bytes;
-    let stdout_task = tokio::spawn(read_capped(stdout_pipe, cap, spec.events.clone(), false));
-    let stderr_task = tokio::spawn(read_capped(stderr_pipe, cap, spec.events.clone(), true));
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let stdout_task = tokio::spawn(read_capped(
+        stdout_pipe,
+        cap,
+        spec.events.clone(),
+        false,
+        Some((start, Arc::clone(&last_activity_ms))),
+    ));
+    let stderr_task = tokio::spawn(read_capped(
+        stderr_pipe,
+        cap,
+        spec.events.clone(),
+        true,
+        Some((start, Arc::clone(&last_activity_ms))),
+    ));
 
     let pid = child.id();
     let deadline = (!spec.timeout.is_zero()).then(|| tokio::time::Instant::now() + spec.timeout);
+    let idle_limit_ms = (!spec.idle_timeout.is_zero())
+        .then(|| spec.idle_timeout.as_millis().min(u128::from(u64::MAX)) as u64);
     let cancel = spec.cancel.clone();
     let mut timed_out = false;
+    let mut idle_timed_out = false;
     let mut cancelled = false;
     let mut wait_failed = false;
 
@@ -202,6 +223,15 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
         {
             timed_out = true;
             break None;
+        }
+        if let Some(limit_ms) = idle_limit_ms {
+            let now_ms = start.elapsed().as_millis() as u64;
+            let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= limit_ms {
+                timed_out = true;
+                idle_timed_out = true;
+                break None;
+            }
         }
 
         match tokio::time::timeout(POLL_INTERVAL, child.wait()).await {
@@ -237,6 +267,7 @@ pub async fn run_process(mut spec: SpawnSpec) -> Result<ProcessOutput> {
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
+        idle_timed_out,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -246,6 +277,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     max_bytes: usize,
     sink: Option<mpsc::UnboundedSender<ProcessEvent>>,
     is_stderr: bool,
+    activity: Option<(Instant, Arc<AtomicU64>)>,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -256,6 +288,9 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                if let Some((start, ref atomic)) = activity {
+                    atomic.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
                 let mut data = std::mem::take(&mut pending);
                 data.extend_from_slice(&chunk[..n]);
 
@@ -430,6 +465,7 @@ mod tests {
             cwd: std::env::current_dir().unwrap(),
             env: Vec::new(),
             timeout: Duration::ZERO,
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 1024,
             stdin: None,
             events: None,
@@ -543,6 +579,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             env: Vec::new(),
             timeout: Duration::from_secs(10),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 4096,
             stdin: None,
             events: None,
@@ -568,6 +605,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             env: Vec::new(),
             timeout: Duration::from_secs(10),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 4096,
             stdin: None,
             events: None,
@@ -590,6 +628,7 @@ mod tests {
             cwd: PathBuf::from("."),
             env: Vec::new(),
             timeout: Duration::from_secs(10),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 4096,
             stdin: None,
             events: None,
@@ -669,6 +708,7 @@ mod tests {
             cwd: std::env::current_dir().unwrap(),
             env: Vec::new(),
             timeout: Duration::from_secs(15),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 16 * 1024,
             stdin: Some(payload),
             events: None,
@@ -699,6 +739,7 @@ mod tests {
             cwd: std::env::current_dir().unwrap(),
             env: Vec::new(),
             timeout: Duration::from_secs(10),
+            idle_timeout: Duration::ZERO,
             max_output_bytes: 4096,
             stdin: Some(payload),
             events: None,
@@ -715,7 +756,7 @@ mod tests {
     async fn read_capped_notifies_once_when_output_exceeds_cap() {
         let payload = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let out = read_capped(std::io::Cursor::new(payload), 16, Some(tx), false).await;
+        let out = read_capped(std::io::Cursor::new(payload), 16, Some(tx), false, None).await;
 
         assert_eq!(out, b"0123456789abcdef");
         let mut events = Vec::new();
@@ -727,5 +768,80 @@ mod tests {
             .filter(|ev| matches!(ev, ProcessEvent::Stderr(msg) if msg.contains("further live output truncated")))
             .collect();
         assert_eq!(notices.len(), 1, "events={events:?}");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_kills_silent_process() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".into(), "ping -n 5 127.0.0.1 >nul".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "sleep 4".into()]);
+
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from(program),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_millis(400),
+            max_output_bytes: 4096,
+            stdin: None,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(out.timed_out, "expected timed_out");
+        assert!(out.idle_timed_out, "expected idle_timed_out");
+        assert!(out.elapsed_ms < 3000, "elapsed_ms={}", out.elapsed_ms);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_resets_when_output_arrives() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd",
+            vec![
+                "/C".into(),
+                "echo 1 & ping -n 2 127.0.0.1 >nul & echo 2 & ping -n 2 127.0.0.1 >nul & echo 3"
+                    .into(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "sh",
+            vec![
+                "-c".into(),
+                "for i in 1 2 3; do echo $i; sleep 0.6; done".into(),
+            ],
+        );
+
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from(program),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_millis(1600),
+            max_output_bytes: 4096,
+            stdin: None,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(!out.timed_out, "unexpected timeout: {out:?}");
+        assert!(!out.idle_timed_out, "unexpected idle timeout: {out:?}");
+        assert_eq!(out.exit_code, Some(0));
     }
 }

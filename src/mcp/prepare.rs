@@ -38,6 +38,8 @@ pub struct RunAgentArgs {
     #[serde(default)]
     pub timeout_sec: Option<u64>,
     #[serde(default)]
+    pub idle_timeout_sec: Option<u64>,
+    #[serde(default)]
     pub isolate_state: Option<bool>,
     #[serde(default)]
     pub fallback: Vec<BackendKind>,
@@ -170,6 +172,10 @@ pub fn resolve_run_request(
             .timeout_sec
             .or_else(|| role.and_then(|r| r.timeout_sec))
             .unwrap_or(cfg.defaults.timeout_sec),
+        idle_timeout_sec: args
+            .idle_timeout_sec
+            .or_else(|| role.and_then(|r| r.idle_timeout_sec))
+            .unwrap_or(cfg.defaults.idle_timeout_sec),
         isolate_state: args
             .isolate_state
             .or_else(|| role.and_then(|r| r.isolate_state))
@@ -344,6 +350,7 @@ pub(super) const PARALLEL_SHARED_FIELDS: &[&str] = &[
     "permission",
     "files",
     "timeout_sec",
+    "idle_timeout_sec",
     "isolate_state",
     "fallback",
     "worktree",

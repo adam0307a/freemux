@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::backends::opencode_bridge::{FinalTurn, ServeBridge, server_auth_env, watch_questions};
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
+    format_timeout_message,
 };
 use crate::config::home_dir;
 use crate::process::{ProcessEvent, ProcessOutput, SpawnSpec, run_process};
@@ -165,6 +166,7 @@ async fn run_direct(req: RunRequest, resolved: ResolvedCommand) -> Result<RunRes
         cwd: req.cwd.clone(),
         env,
         timeout: Duration::from_secs(req.timeout_sec),
+        idle_timeout: Duration::from_secs(req.idle_timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
         stdin: None,
         events: req.events.clone(),
@@ -217,6 +219,7 @@ async fn run_attached(
         cwd: req.cwd.clone(),
         env,
         timeout: Duration::ZERO,
+        idle_timeout: Duration::ZERO,
         max_output_bytes: MAX_OUTPUT_BYTES,
         stdin: None,
         events: req.events.clone(),
@@ -262,14 +265,8 @@ fn build_result(
     let stderr_excerpt = excerpt_stderr(&output.stderr);
 
     if output.timed_out {
-        let msg = if parsed.text.is_empty() {
-            format!("Timed out after {}s", req.timeout_sec)
-        } else {
-            format!(
-                "Timed out after {}s. Partial output:\n{}",
-                req.timeout_sec, parsed.text
-            )
-        };
+        let msg =
+            format_timeout_message(req.timeout_sec, req.idle_timeout_sec, &output, &parsed.text);
         return RunResult {
             status: "timeout".to_string(),
             backend: req.backend,
@@ -282,6 +279,7 @@ fn build_result(
             stderr_excerpt,
             fallback_from: None,
             attempted_backends: Vec::new(),
+            attempt_failures: Vec::new(),
             worktree: None,
         };
     }
@@ -314,6 +312,7 @@ fn build_result(
         stderr_excerpt,
         fallback_from: None,
         attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
         worktree: None,
     }
 }
@@ -529,6 +528,7 @@ mod tests {
             files: Vec::new(),
             session_id: None,
             timeout_sec: 180,
+            idle_timeout_sec: 0,
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,
@@ -569,6 +569,7 @@ mod tests {
             files: vec!["existing.txt".to_string()],
             session_id: None,
             timeout_sec: 30,
+            idle_timeout_sec: 0,
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,
