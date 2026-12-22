@@ -1088,7 +1088,11 @@ async fn handle_worktree_command(action: WorktreeAction) -> Result<()> {
                         w.id,
                         format_relative_age(w.modified_unix),
                         w.repo.as_deref().unwrap_or("(unknown)"),
-                        if w.repo_exists { "" } else { " (deleted)" }
+                        match (w.running, w.repo_exists) {
+                            (true, _) => " (running)",
+                            (false, true) => "",
+                            (false, false) => " (deleted)",
+                        }
                     );
                 }
             }

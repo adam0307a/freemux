@@ -295,40 +295,36 @@ impl App {
                     picker.finish_loading();
                 }
             }
+            RunEvent::WorktreeFound { scan_id, worktree } => {
+                self.add_found_worktree(scan_id, *worktree);
+            }
+            RunEvent::WorktreeScanDone { scan_id, result } => {
+                self.finish_worktree_scan(scan_id, result);
+            }
             RunEvent::WorktreeApplied {
                 worktree_path,
                 result,
             } => match result {
                 Ok(msg) => {
-                    if self
-                        .diff_modal
-                        .as_ref()
-                        .is_some_and(|m| m.diff.worktree_path == worktree_path)
-                    {
-                        self.diff_modal = None;
-                    }
-                    if let Some(res) = self.result.as_mut()
-                        && res
-                            .worktree
-                            .as_ref()
-                            .is_some_and(|w| w.worktree_path == worktree_path)
-                    {
-                        res.worktree = None;
-                    }
+                    self.forget_worktree(&worktree_path);
                     self.set_status(msg, MsgKind::Ok);
                 }
                 Err(err) => {
-                    if let Some(modal) = self.diff_modal.as_mut()
-                        && modal.diff.worktree_path == worktree_path
-                    {
+                    self.finished_worktrees.retain(|p| p != &worktree_path);
+                    if let Some(modal) = self.diff_modal.as_mut() {
                         modal.busy = None;
                     }
                     self.set_status(format!("Apply failed: {err}"), MsgKind::Error);
                 }
             },
-            RunEvent::WorktreeDiscarded { error } => match error {
+            RunEvent::WorktreeDiscarded {
+                worktree_path,
+                error,
+            } => match error {
                 None => self.set_status("Discarded worktree changes.", MsgKind::Warn),
                 Some(err) => {
+                    // Whatever is left of it shows up again the next time the window opens.
+                    self.finished_worktrees.retain(|p| p != &worktree_path);
                     self.set_status(format!("Worktree cleanup warning: {err}"), MsgKind::Warn)
                 }
             },
@@ -590,7 +586,7 @@ impl App {
             stderr_excerpt: None,
             fallback_from,
             attempted_backends,
-            attempt_failures,
+            attempt_failures: attempt_failures.clone(),
             worktree: worktree_diff,
         });
         self.result_prompt = prompt.clone();
@@ -602,6 +598,7 @@ impl App {
             elapsed_ms: Some(elapsed_ms),
             session_id: session_id.clone(),
             fallback_from,
+            attempt_failures,
             worktree_summary: wt_summary,
             result: text.clone(),
         });

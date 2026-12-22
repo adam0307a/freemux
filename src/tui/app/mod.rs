@@ -25,8 +25,8 @@ pub(in crate::tui::app) use ratatui::layout::Rect;
 pub(in crate::tui::app) use tokio::sync::{mpsc, watch};
 
 pub(in crate::tui::app) use crate::backends::{
-    BackendInfo, BackendKind, PermissionMode, RunResult, detect_all_backends, execute_backend,
-    is_image_path,
+    AttemptFailure, BackendInfo, BackendKind, PermissionMode, RunResult, detect_all_backends,
+    execute_backend, is_image_path,
 };
 pub(in crate::tui::app) use crate::claude_context::{self, ClaudeContext, Include};
 pub(in crate::tui::app) use crate::config::{AgentRoleConfig, AppConfig};
@@ -47,7 +47,7 @@ pub(in crate::tui::app) use crate::skills::{
     SkillInstallStatus, SkillTargetInfo, SkillTargetKind, discover_all_skill_targets,
     install_skill_to, remove_skill_at, status_for_path,
 };
-pub(in crate::tui::app) use crate::worktree::{self, WorktreeDiff};
+pub(in crate::tui::app) use crate::worktree::{self, PendingWorktree, WorktreeDiff};
 
 pub(in crate::tui::app) use super::StartupAttach;
 
@@ -518,6 +518,7 @@ pub struct ChatTurn {
     pub elapsed_ms: Option<u64>,
     pub session_id: Option<String>,
     pub fallback_from: Option<BackendKind>,
+    pub attempt_failures: Vec<AttemptFailure>,
     pub worktree_summary: Option<String>,
     pub result: String,
 }
@@ -730,9 +731,20 @@ pub enum RunEvent {
         worktree_path: String,
         result: Result<String, String>,
     },
-    /// Async `remove_worktree` completed.
+    /// Async `remove_worktree` completed for `worktree_path`.
     WorktreeDiscarded {
+        worktree_path: String,
         error: Option<String>,
+    },
+    /// The `F6` scan came across a worktree that waits for review.
+    WorktreeFound {
+        scan_id: u64,
+        worktree: Box<PendingWorktree>,
+    },
+    /// That scan is over: how many worktrees wait in other repositories, or why it failed.
+    WorktreeScanDone {
+        scan_id: u64,
+        result: Result<usize, String>,
     },
 }
 
@@ -1311,12 +1323,70 @@ impl SessionPicker {
     }
 }
 
-/// Interactive modal for reviewing, applying, or discarding an isolated git worktree diff.
+/// `F6` window: worktree changes that wait to be applied or discarded, one of them open.
 #[derive(Debug, Clone)]
 pub struct DiffModal {
-    pub diff: WorktreeDiff,
+    /// The last run's changes first, if it left any, then the others as the scan finds them.
+    pub items: Vec<DiffItem>,
+    pub selected: usize,
     pub scroll: usize,
     pub busy: Option<&'static str>,
+    /// Events of a scan started for an earlier opening of the window carry another id.
+    pub scan_id: u64,
+    pub scanning: bool,
+    /// Worktrees that wait in other repositories.
+    pub elsewhere: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffItem {
+    pub diff: WorktreeDiff,
+    /// `None` for the run that just finished in this window.
+    pub modified_unix: Option<u64>,
+}
+
+impl DiffModal {
+    pub fn current(&self) -> Option<&WorktreeDiff> {
+        self.items.get(self.selected).map(|item| &item.diff)
+    }
+
+    /// First item to draw in a list `height` rows tall, so that the selected one is visible.
+    pub fn list_start(&self, height: usize) -> usize {
+        (self.selected + 1).saturating_sub(height)
+    }
+
+    fn select(&mut self, idx: usize) {
+        if idx < self.items.len() && idx != self.selected {
+            self.selected = idx;
+            self.scroll = 0;
+        }
+    }
+
+    /// Go to the next or previous worktree, around the ends.
+    fn step(&mut self, forward: bool) {
+        let count = self.items.len();
+        if count > 1 {
+            let offset = if forward { 1 } else { count - 1 };
+            self.select((self.selected + offset) % count);
+        }
+    }
+
+    fn remove(&mut self, worktree_path: &str) {
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|item| item.diff.worktree_path == worktree_path)
+        else {
+            return;
+        };
+        self.items.remove(idx);
+        if idx == self.selected {
+            self.scroll = 0;
+        }
+        if idx < self.selected || self.selected == self.items.len() {
+            self.selected = self.selected.saturating_sub(1);
+        }
+    }
 }
 
 /// Snapshot of the terminal character cells from the last rendered frame.
@@ -1441,6 +1511,7 @@ pub struct HitAreas {
     pub slash_menu: Option<Rect>,
     pub backend_picker: Option<Rect>,
     pub backend_picker_box: Option<Rect>,
+    pub diff_list: Option<Rect>,
     pub diff_view: Option<Rect>,
     pub skill_list: Option<Rect>,
     pub skill_preview: Option<Rect>,
@@ -1554,6 +1625,9 @@ pub struct App {
     esc_interrupt_at: Option<Instant>,
     /// Monotonic id of the latest background `Ctrl+G` session scan.
     session_load_seq: u64,
+    diff_scan_seq: u64,
+    /// Paths applied or discarded here: a scan may still see them while they are being removed.
+    finished_worktrees: Vec<String>,
 
     pub history: Vec<HistoryEntry>,
     pub history_sel: usize,
@@ -1718,6 +1792,8 @@ impl App {
             cancel_tx: None,
             esc_interrupt_at: None,
             session_load_seq: 0,
+            diff_scan_seq: 0,
+            finished_worktrees: Vec::new(),
             history: Vec::new(),
             history_sel: 0,
             history_detail_focus: false,
@@ -2245,6 +2321,7 @@ impl App {
                 elapsed_ms: None,
                 session_id: None,
                 fallback_from: None,
+                attempt_failures: Vec::new(),
                 worktree_summary: None,
                 result: t.result.clone(),
             })

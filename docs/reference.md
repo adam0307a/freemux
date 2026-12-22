@@ -24,7 +24,7 @@
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
 | `Enter` (in `Prompt`) / `Ctrl+R` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
 | `F5` / `Ctrl+P` (or click `F5 Options ▸`) | Show / hide the left-hand **Run Options** drawer (`~/.freemux/run_options`; `Esc` inside drawer fields also closes it) |
-| `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
+| `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path. It also lists the changes that earlier runs, or other `freemux` processes, left in this project: `Tab` / `←→` or a click switches between them |
 | `s` (on `F1 Backends`) | Open **Skill Manager** (`Enter`/`i` install, `a` install all detected, `x` remove `skills/freemux/SKILL.md`) |
 | `F8` | Show / hide agent **thinking** (dim italic `∴` lines in Activity — OpenCode/Kilo, Claude Code, Cline, Codex, DeepSeek) |
 | `F7` / `Ctrl+T` | Open **Theme Picker** across **22 themes** (`↑↓`/wheel live preview, `Enter` apply & save to `~/.freemux/theme`, `Esc` revert) |
@@ -50,7 +50,7 @@
 | `freemux run --backend <name> [--fallback a,b] [--worktree [--verify "<cmd>"]] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, `--permission`, `--model`, `--timeout`) |
 | `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--no-share-worktree`, `--verify "<cmd>"`, `--list`) |
 | `freemux parallel -b agy,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
-| `freemux worktree [list\|apply <id>\|discard <id>...]` | Show, apply or delete what `--worktree` runs left behind (`--cwd <repo>`, `list --json`). `apply` uses the exact changes, changes nothing on a conflict, and removes the worktree afterwards |
+| `freemux worktree [list\|apply <id>\|discard <id>...]` | Show, apply or delete what `--worktree` runs left behind (`--cwd <repo>`, `list --json`). A worktree whose run is still going on is marked `(running)` and refused. `apply` uses the exact changes, changes nothing on a conflict, and removes the worktree afterwards |
 | `freemux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `freemux` skill across detected CLI & IDE skill folders (`install --all` installs to all known targets even if not yet detected) |
 | `freemux setup <antigravity\|claude-desktop\|claude-code\|cursor> [--dry-run] [--remove] [--config <path>]` | One-command host IDE setup: configures `freemux serve` MCP entry (with backup) and installs the built-in skill |
 | `freemux doctor [--json] [--no-quota]` | Detect installed CLI backends with live quota/usage (`--no-quota` skips network/CLI quota lookups) |

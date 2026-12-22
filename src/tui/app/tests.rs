@@ -1738,13 +1738,17 @@ fn diff_modal_apply_and_discard_events_update_state_and_status() {
     );
 
     // Discard event updates status both cleanly and on cleanup warning.
-    app.handle_run_event(RunEvent::WorktreeDiscarded { error: None });
+    app.handle_run_event(RunEvent::WorktreeDiscarded {
+        worktree_path: wt_path.clone(),
+        error: None,
+    });
     assert_eq!(
         app.status.as_ref().unwrap().text,
         "Discarded worktree changes."
     );
 
     app.handle_run_event(RunEvent::WorktreeDiscarded {
+        worktree_path: wt_path,
         error: Some("permission denied".to_string()),
     });
     assert!(
@@ -1754,6 +1758,212 @@ fn diff_modal_apply_and_discard_events_update_state_and_status() {
             .text
             .contains("Worktree cleanup warning")
     );
+}
+
+fn waiting_diff(path: &str) -> WorktreeDiff {
+    WorktreeDiff {
+        repo_root: "/tmp/repo".to_string(),
+        worktree_path: path.to_string(),
+        stat: String::new(),
+        files_changed: 1,
+        insertions: 1,
+        deletions: 0,
+        diff: "+hello\n".to_string(),
+        truncated: false,
+        includes_uncommitted: false,
+        base_commit: String::new(),
+        verify: None,
+    }
+}
+
+fn run_result_with(worktree: Option<WorktreeDiff>) -> RunResult {
+    RunResult {
+        status: "success".to_string(),
+        backend: BackendKind::Opencode,
+        agent: None,
+        model: None,
+        result: "done".to_string(),
+        session_id: None,
+        exit_code: Some(0),
+        execution_time_ms: 10,
+        stderr_excerpt: None,
+        fallback_from: None,
+        attempted_backends: Vec::new(),
+        attempt_failures: Vec::new(),
+        worktree,
+    }
+}
+
+fn open_worktree(app: &App) -> Option<&str> {
+    app.diff_modal
+        .as_ref()
+        .and_then(DiffModal::current)
+        .map(|diff| diff.worktree_path.as_str())
+}
+
+#[test]
+fn diff_window_walks_through_waiting_worktrees_and_closes_after_the_last() {
+    let mut app = test_app();
+    app.result = Some(run_result_with(Some(waiting_diff("/wt/a"))));
+    app.open_diff_modal();
+    let scan_id = app.diff_modal.as_ref().unwrap().scan_id;
+    let found = |app: &mut App, scan_id, path: &str| {
+        app.handle_run_event(RunEvent::WorktreeFound {
+            scan_id,
+            worktree: Box::new(PendingWorktree {
+                modified_unix: 1,
+                diff: waiting_diff(path),
+            }),
+        });
+    };
+    found(&mut app, scan_id, "/wt/b");
+    found(&mut app, scan_id, "/wt/c");
+    found(&mut app, scan_id, "/wt/a"); // already open
+    found(&mut app, scan_id + 1, "/wt/from-another-scan");
+    app.handle_run_event(RunEvent::WorktreeScanDone {
+        scan_id,
+        result: Ok(2),
+    });
+    let modal = app.diff_modal.as_ref().unwrap();
+    assert_eq!((modal.items.len(), modal.elsewhere), (3, 2));
+    assert!(!modal.scanning);
+
+    // The last run's own changes open first; Tab goes around in both directions.
+    assert_eq!(open_worktree(&app), Some("/wt/a"));
+    app.diff_modal.as_mut().unwrap().scroll = 7;
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(open_worktree(&app), Some("/wt/b"));
+    assert_eq!(app.diff_modal.as_ref().unwrap().scroll, 0);
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(open_worktree(&app), Some("/wt/c"));
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(open_worktree(&app), Some("/wt/a"));
+    app.handle_key(key(KeyCode::Left));
+    assert_eq!(open_worktree(&app), Some("/wt/c"));
+
+    // Applying one leaves the others open, and the last run's result alone.
+    let applied = |app: &mut App, path: &str| {
+        app.diff_modal.as_mut().unwrap().busy = Some("Applying patch…");
+        app.handle_run_event(RunEvent::WorktreeApplied {
+            worktree_path: path.to_string(),
+            result: Ok("Applied 1 file(s) (+1 -0).".to_string()),
+        });
+    };
+    applied(&mut app, "/wt/c");
+    assert_eq!(open_worktree(&app), Some("/wt/b"));
+    assert!(app.diff_modal.as_ref().unwrap().busy.is_none());
+    assert!(app.result.as_ref().unwrap().worktree.is_some());
+    applied(&mut app, "/wt/b");
+    applied(&mut app, "/wt/a");
+    assert!(app.diff_modal.is_none());
+    assert!(app.result.as_ref().unwrap().worktree.is_none());
+}
+
+#[test]
+fn diff_window_closes_with_a_reason_when_nothing_waits() {
+    for (result, expected) in [
+        (Ok(0), "No worktree changes waiting"),
+        (Ok(3), "3 in other projects"),
+        (Err("not a git repo: /x".to_string()), "not a git repo: /x"),
+    ] {
+        let mut app = test_app();
+        app.open_diff_modal();
+        let modal = app.diff_modal.as_ref().expect("window opens for the scan");
+        let scan_id = modal.scan_id;
+        for code in [KeyCode::Tab, KeyCode::Char('a'), KeyCode::Char('x')] {
+            app.handle_key(key(code));
+        }
+        app.handle_run_event(RunEvent::WorktreeScanDone { scan_id, result });
+        assert!(app.diff_modal.is_none());
+        let status = &app.status.as_ref().unwrap().text;
+        assert!(status.contains(expected), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn f6_finds_applies_and_discards_worktrees_of_earlier_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@freemux.dev"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init"]);
+    std::fs::write(repo.join("hello.txt"), "line1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    let leave_behind = |file: &'static str| async move {
+        let handle = worktree::create_worktree(repo).await.unwrap();
+        std::fs::write(handle.worktree_dir.join(file), "from a worker\n").unwrap();
+        handle.worktree_dir.clone()
+    };
+    let kept = leave_behind("kept.txt").await;
+    let dropped = leave_behind("dropped.txt").await;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(AppConfig::default(), tx);
+    app.cwd = TextInput::new(&repo.to_string_lossy());
+    async fn pump(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<RunEvent>,
+        until: impl Fn(&RunEvent) -> bool,
+    ) {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+                .await
+                .expect("event arrives")
+                .unwrap();
+            let last = until(&event);
+            app.handle_run_event(event);
+            if last {
+                return;
+            }
+        }
+    }
+    let scan_done = |e: &RunEvent| matches!(e, RunEvent::WorktreeScanDone { .. });
+    let select = |app: &mut App, path: &Path| {
+        let modal = app.diff_modal.as_mut().unwrap();
+        modal.selected = modal
+            .items
+            .iter()
+            .position(|item| Path::new(&item.diff.worktree_path) == path)
+            .expect("worktree is listed");
+    };
+
+    app.handle_key(key(KeyCode::F(6)));
+    pump(&mut app, &mut rx, scan_done).await;
+    assert_eq!(app.diff_modal.as_ref().unwrap().items.len(), 2);
+
+    select(&mut app, &dropped);
+    app.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(open_worktree(&app).map(Path::new), Some(kept.as_path()));
+    // Reopened while the removal is still going on: it must not come back.
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::F(6)));
+    pump(&mut app, &mut rx, scan_done).await;
+    assert_eq!(app.diff_modal.as_ref().unwrap().items.len(), 1);
+
+    app.handle_key(key(KeyCode::Char('a')));
+    pump(&mut app, &mut rx, |e| {
+        matches!(e, RunEvent::WorktreeApplied { .. })
+    })
+    .await;
+    assert!(app.diff_modal.is_none(), "{:?}", app.status);
+    assert!(repo.join("kept.txt").is_file());
+    assert!(!repo.join("dropped.txt").exists());
+    assert!(!kept.exists());
+    for _ in 0..100 {
+        if !dropped.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!dropped.exists());
 }
 
 #[test]

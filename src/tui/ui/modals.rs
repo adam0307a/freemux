@@ -3,14 +3,42 @@ use super::run::render_text_row;
 use super::widgets::*;
 use super::*;
 
+/// Rows of the `F6` list before it scrolls.
+const DIFF_LIST_MAX_ROWS: usize = 5;
+
 pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme;
     let Some(modal) = app.diff_modal.as_mut() else {
         return;
     };
 
-    let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(6)]).split(area);
-    let title = if modal.diff.includes_uncommitted {
+    app.hits.diff_list = None;
+    let Some(current) = modal.current() else {
+        let block = panel_block(" Worktree Diff Review ", true);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Looking for worktree changes…",
+                Style::default().fg(th().dim),
+            ))),
+            inner,
+        );
+        return;
+    };
+
+    // The list only takes room when there is something to choose from.
+    let list_height = match modal.items.len() {
+        0 | 1 => 0,
+        n => n.min(DIFF_LIST_MAX_ROWS) as u16 + 2,
+    };
+    let rows = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(list_height),
+        Constraint::Min(6),
+    ])
+    .split(area);
+    let title = if current.includes_uncommitted {
         " Worktree Diff Review (isolated git worktree · includes uncommitted changes · main repo untouched) "
     } else {
         " Worktree Diff Review (isolated git worktree · main repo untouched) "
@@ -78,41 +106,70 @@ pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
             Line::from(vec![
                 Span::styled(" Changes: ", Style::default().fg(th().dim)),
                 Span::styled(
-                    format!("{} file(s) ", modal.diff.files_changed),
+                    format!("{} file(s) ", current.files_changed),
                     Style::default().fg(th().text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("+{} ", modal.diff.insertions),
+                    format!("+{} ", current.insertions),
                     Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("-{} ", modal.diff.deletions),
+                    format!("-{} ", current.deletions),
                     Style::default().fg(th().err).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled("  Repo: ", Style::default().fg(th().dim)),
-                Span::raw(modal.diff.repo_root.clone()),
+                Span::raw(current.repo_root.clone()),
+                Span::styled(
+                    if modal.scanning {
+                        "  looking for more…".to_string()
+                    } else if modal.elsewhere > 0 {
+                        format!("  {} more in other projects", modal.elsewhere)
+                    } else {
+                        String::new()
+                    },
+                    Style::default().fg(th().dim),
+                ),
             ]),
             actions_line,
         ];
         frame.render_widget(Paragraph::new(info_lines), header_inner);
     }
 
+    if list_height > 0 {
+        let block = panel_block(
+            format!(" Waiting for review ({}) ", modal.items.len()),
+            false,
+        );
+        let inner = block.inner(rows[1]);
+        frame.render_widget(block, rows[1]);
+        let lines: Vec<Line> = modal
+            .items
+            .iter()
+            .enumerate()
+            .skip(modal.list_start(inner.height as usize))
+            .take(inner.height as usize)
+            .map(|(i, item)| diff_list_row(item, i == modal.selected))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        app.hits.diff_list = Some(inner);
+    }
+
     let diff_key = crate::tui::app::DiffCacheKey {
         theme,
-        stat_ptr: modal.diff.stat.as_ptr() as usize,
-        stat_len: modal.diff.stat.len(),
-        diff_ptr: modal.diff.diff.as_ptr() as usize,
-        diff_len: modal.diff.diff.len(),
-        worktree_path_len: modal.diff.worktree_path.len(),
+        stat_ptr: current.stat.as_ptr() as usize,
+        stat_len: current.stat.len(),
+        diff_ptr: current.diff.as_ptr() as usize,
+        diff_len: current.diff.len(),
+        worktree_path_len: current.worktree_path.len(),
     };
-    let diff = &modal.diff;
+    let diff = current;
     let title = format!(" Unified Diff ({}) ", diff.worktree_path);
 
-    app.hits.diff_view = Some(rows[1]);
+    app.hits.diff_view = Some(rows[2]);
     let mut scroll = modal.scroll;
     let diff_inner = render_cached_scrollable(
         frame,
-        rows[1],
+        rows[2],
         title,
         &mut app.diff_cache,
         diff_key,
@@ -151,6 +208,42 @@ pub(super) fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     modal.scroll = scroll;
     register_selectable(app, diff_inner);
+}
+
+fn diff_list_row(item: &DiffItem, selected: bool) -> Line<'static> {
+    let diff = &item.diff;
+    let id = std::path::Path::new(&diff.worktree_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let age = item
+        .modified_unix
+        .map_or_else(|| "last run".to_string(), format_relative_age);
+    // Stat lines read `<path> | <count> <bar>`. Without changes, the text says why.
+    let mut files = diff.stat.lines().filter_map(|line| line.split_once('|'));
+    let what = match (files.next(), files.next()) {
+        (Some((path, _)), None) => path.trim().to_string(),
+        (Some((path, _)), Some(_)) => format!("{}, …", path.trim()),
+        (None, _) => diff.diff.lines().next().unwrap_or_default().to_string(),
+    };
+    let changes = if diff.files_changed > 0 {
+        format!(
+            "{} file(s) +{} -{}",
+            diff.files_changed, diff.insertions, diff.deletions
+        )
+    } else {
+        "-".to_string()
+    };
+    Line::from(vec![
+        Span::styled(
+            format!(" {id:<14}"),
+            Style::default().add_modifier(bold_if(selected)),
+        ),
+        Span::styled(format!("{age:<10}"), Style::default().fg(th().dim)),
+        Span::styled(format!("{changes:<24}"), Style::default().fg(th().ok)),
+        Span::styled(what, Style::default().fg(th().text)),
+    ])
+    .style(row_style(selected))
 }
 
 /// Loading view for the `Ctrl+G` list while sessions are read from disk: spinner, elapsed

@@ -1,20 +1,124 @@
 use super::*;
 
 impl App {
+    /// Open the review window with what the last run left, if anything.
     pub(in crate::tui::app) fn open_diff_modal(&mut self) {
-        let Some(diff) = self.result.as_ref().and_then(|r| r.worktree.clone()) else {
-            self.set_status(
-                "No worktree diff available. Enable 'Worktree: on' before running an edit task.",
-                MsgKind::Info,
-            );
-            return;
-        };
+        let last_run = self.result.as_ref().and_then(|r| r.worktree.clone());
         self.file_picker = None;
         self.diff_modal = Some(DiffModal {
-            diff,
+            items: last_run
+                .into_iter()
+                .map(|diff| DiffItem {
+                    diff,
+                    modified_unix: None,
+                })
+                .collect(),
+            selected: 0,
             scroll: 0,
             busy: None,
+            scan_id: self.diff_scan_seq,
+            scanning: false,
+            elsewhere: 0,
         });
+    }
+
+    /// Look for worktrees that earlier runs, or other freemux processes, left in this project.
+    pub(in crate::tui::app) fn start_worktree_scan(&mut self) {
+        let cwd = self.effective_cwd();
+        let Some(modal) = self.diff_modal.as_mut() else {
+            return;
+        };
+        self.diff_scan_seq += 1;
+        let scan_id = self.diff_scan_seq;
+        modal.scan_id = scan_id;
+        modal.scanning = true;
+        let mut known = self.finished_worktrees.clone();
+        known.extend(
+            modal
+                .items
+                .iter()
+                .map(|item| item.diff.worktree_path.clone()),
+        );
+        let tx = self.run_tx.clone();
+        tokio::spawn(async move {
+            let result = worktree::scan_pending_worktrees(&cwd, &known, |worktree| {
+                let _ = tx.send(RunEvent::WorktreeFound {
+                    scan_id,
+                    worktree: Box::new(worktree),
+                });
+            })
+            .await
+            .map_err(|err| err.to_string());
+            let _ = tx.send(RunEvent::WorktreeScanDone { scan_id, result });
+        });
+    }
+
+    pub(in crate::tui::app) fn add_found_worktree(&mut self, scan_id: u64, found: PendingWorktree) {
+        let path = &found.diff.worktree_path;
+        if self.finished_worktrees.contains(path) {
+            return;
+        }
+        if let Some(modal) = self.diff_modal.as_mut()
+            && modal.scan_id == scan_id
+            && !modal
+                .items
+                .iter()
+                .any(|item| &item.diff.worktree_path == path)
+        {
+            modal.items.push(DiffItem {
+                modified_unix: Some(found.modified_unix),
+                diff: found.diff,
+            });
+        }
+    }
+
+    pub(in crate::tui::app) fn finish_worktree_scan(
+        &mut self,
+        scan_id: u64,
+        result: Result<usize, String>,
+    ) {
+        let Some(modal) = self.diff_modal.as_mut().filter(|m| m.scan_id == scan_id) else {
+            return;
+        };
+        modal.scanning = false;
+        modal.elsewhere = *result.as_ref().unwrap_or(&0);
+        let nothing_waits = modal.items.is_empty();
+        if nothing_waits {
+            self.diff_modal = None;
+        }
+        match result {
+            Ok(0) if nothing_waits => self.set_status(
+                "No worktree changes waiting. Enable 'Worktree: on' before an edit task.",
+                MsgKind::Info,
+            ),
+            Ok(elsewhere) if nothing_waits => self.set_status(
+                format!(
+                    "No worktree changes waiting here, {elsewhere} in other projects (`freemux worktree`)."
+                ),
+                MsgKind::Info,
+            ),
+            Ok(_) => {}
+            Err(err) => self.set_status(err, MsgKind::Warn),
+        }
+    }
+
+    /// Take an applied or discarded worktree out of the window and out of the last result.
+    pub(in crate::tui::app) fn forget_worktree(&mut self, worktree_path: &str) {
+        if let Some(modal) = self.diff_modal.as_mut() {
+            modal.busy = None;
+            modal.remove(worktree_path);
+            if modal.items.is_empty() {
+                self.diff_modal = None;
+            }
+        }
+        if let Some(res) = self.result.as_mut()
+            && res
+                .worktree
+                .as_ref()
+                .is_some_and(|w| w.worktree_path == worktree_path)
+        {
+            res.worktree = None;
+        }
     }
 
     pub(in crate::tui::app) fn handle_diff_modal_key(&mut self, key: KeyEvent) {
@@ -39,6 +143,8 @@ impl App {
                 KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('d') if !is_busy => {
                     action = Action::Discard
                 }
+                KeyCode::Tab | KeyCode::Right if !is_busy => modal.step(true),
+                KeyCode::BackTab | KeyCode::Left if !is_busy => modal.step(false),
                 KeyCode::Char('c') | KeyCode::Char('C') => action = Action::CopyPath,
                 KeyCode::Char('o') | KeyCode::Char('O') => action = Action::OpenFolder,
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -61,8 +167,8 @@ impl App {
             }
             Action::CopyPath => self.copy_worktree_path(),
             Action::OpenFolder => {
-                if let Some(modal) = self.diff_modal.as_ref() {
-                    let path = modal.diff.worktree_path.clone();
+                if let Some(diff) = self.diff_modal.as_ref().and_then(DiffModal::current) {
+                    let path = diff.worktree_path.clone();
                     match open_folder_in_os(&path) {
                         Ok(()) => self.set_status(format!("Opened folder: {path}"), MsgKind::Ok),
                         Err(err) => {
@@ -72,17 +178,20 @@ impl App {
                 }
             }
             Action::Apply => {
-                if let Some(modal) = self.diff_modal.as_mut() {
-                    let repo = PathBuf::from(&modal.diff.repo_root);
-                    let wt = PathBuf::from(&modal.diff.worktree_path);
-                    let worktree_path = modal.diff.worktree_path.clone();
+                if let Some(modal) = self.diff_modal.as_mut()
+                    && let Some(diff) = modal.current()
+                {
+                    let repo = PathBuf::from(&diff.repo_root);
+                    let worktree_path = diff.worktree_path.clone();
                     modal.busy = Some("Applying patch…");
+                    self.finished_worktrees.push(worktree_path.clone());
                     self.set_status("Applying worktree patch…", MsgKind::Info);
                     let tx = self.run_tx.clone();
                     tokio::spawn(async move {
-                        let result = worktree::apply_worktree_changes(&repo, &wt)
-                            .await
-                            .map_err(|err| format!("{err:#}"));
+                        let result =
+                            worktree::apply_worktree_changes(&repo, Path::new(&worktree_path))
+                                .await
+                                .map_err(|err| format!("{err:#}"));
                         let _ = tx.send(RunEvent::WorktreeApplied {
                             worktree_path,
                             result,
@@ -91,26 +200,22 @@ impl App {
                 }
             }
             Action::Discard => {
-                if let Some(modal) = self.diff_modal.take() {
-                    let repo = PathBuf::from(&modal.diff.repo_root);
-                    let wt = PathBuf::from(&modal.diff.worktree_path);
-                    let worktree_path = modal.diff.worktree_path.clone();
-                    if let Some(res) = self.result.as_mut()
-                        && res
-                            .worktree
-                            .as_ref()
-                            .is_some_and(|w| w.worktree_path == worktree_path)
-                    {
-                        res.worktree = None;
-                    }
+                if let Some(diff) = self.diff_modal.as_ref().and_then(DiffModal::current) {
+                    let repo = PathBuf::from(&diff.repo_root);
+                    let worktree_path = diff.worktree_path.clone();
+                    self.finished_worktrees.push(worktree_path.clone());
+                    self.forget_worktree(&worktree_path);
                     self.set_status("Discarding worktree…", MsgKind::Warn);
                     let tx = self.run_tx.clone();
                     tokio::spawn(async move {
-                        let error = worktree::remove_worktree(&repo, &wt)
+                        let error = worktree::discard_worktree(&repo, Path::new(&worktree_path))
                             .await
                             .err()
                             .map(|err| format!("{err:#}"));
-                        let _ = tx.send(RunEvent::WorktreeDiscarded { error });
+                        let _ = tx.send(RunEvent::WorktreeDiscarded {
+                            worktree_path,
+                            error,
+                        });
                     });
                 }
             }

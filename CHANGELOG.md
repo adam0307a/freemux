@@ -5,10 +5,15 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `--idle-timeout <seconds>` (`idle_timeout_sec` over MCP, in roles, pipeline steps and `[defaults]`) stops a run that has printed nothing for that long. Off by default.
+- Fallback chains return `attempt_failures` (backend, status, reason, elapsed time), and the CLI and the retry notice show the reason.
 - MCP tools `apply_worktree` and `discard_worktree`, and `freemux worktree list|apply|discard`, so a worktree run can be finished without the TUI. Hosts were told to `git apply` the returned diff, which is redacted and may be truncated. `[mcp] require_worktree = true` refuses `apply_worktree`.
+- `F6` lists every worktree change waiting in the current project, not only the last run's (`Tab` / `←→` or a click switches). Before, starting another run or closing `fmx` put unapplied changes out of its reach.
+- The chat says why a backend was given up (`codex (error, 3.2s): usage limit reached`) under the fallback line.
 - `Ctrl+C` and `SIGTERM` cancel running workers and remove their temporary worktrees (exit code 130); before, workers kept running on Linux and macOS.
 
 ### Changed
+- Codex runs use `--sandbox workspace-write` instead of `--full-auto`, and `read-only` / `safe-edit` never wait for an approval.
 - `model`, `cli_agent`, `variant`, `session_id` and `files` values starting with `-` are rejected (write `./-name` for such a file).
 - Background processes that a finished worker left holding its output are stopped after two seconds.
 
@@ -16,6 +21,8 @@ All notable changes to this project will be documented in this file.
 - `--timeout` and cancellation had no effect once the worker had exited while a process it started kept its output open; the run hung until that process ended.
 - On Windows, workers kept running when `freemux` was killed. Each one now lives in a Job Object that ends with `freemux`, which also makes timeouts reach processes whose parent has already exited.
 - A prompt starting with `-` was parsed as an option by backends that take it as an argument.
+- The chat no longer calls a fallback "auto-recovered" when the replacement backend failed too.
+- TUI: panes no longer scroll past their end, and wrapped lines are counted by their real width.
 
 ### Security
 - Flag-like option values (`variant: "--file=/x/.env"`, `cli_agent: "--dir=/x"`) could attach files and leave the working directory behind `[mcp] block_sensitive_files` and `allowed_roots`.
