@@ -1110,6 +1110,25 @@ mod tests {
         }
     }
 
+    /// Table-driven backstop: every rule must redact a minimal sample of its own
+    /// prefix. A rule added (or changed) without its own named test is still
+    /// covered here, and a rule that stops matching its own shape fails loudly.
+    /// The sample is built at run time so no token-looking literal lives in the
+    /// source.
+    #[test]
+    fn every_token_rule_redacts_its_prefix() {
+        for rule in TOKEN_RULES {
+            let filler = "A".repeat(rule.min.max(1));
+            let sample = format!("x {}{} y", rule.prefix, filler);
+            assert_eq!(
+                redact_secrets(&sample),
+                "x [REDACTED] y",
+                "rule for prefix {}",
+                rule.prefix
+            );
+        }
+    }
+
     #[test]
     fn redacts_pem_private_key_blocks() {
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
